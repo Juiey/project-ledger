@@ -1,0 +1,1178 @@
+import { validateBackupDocument } from '../backup/validate';
+import { compareDateStrings, getTodayDateString } from '../ledger/dates';
+import { assertValidCents, formatCents } from '../ledger/money';
+import {
+  buildImpactPreview,
+  normalizeOptionalText,
+  normalizeQuantity,
+  normalizeRequiredText,
+  validateOccurredOn,
+  validateOpeningDate,
+  validateProjectFields,
+} from '../ledger/rules';
+import {
+  type BackupDocumentV1,
+  type CreateProjectInput,
+  type EntryDetail,
+  type EntryFilter,
+  type EntryKind,
+  type EntryListItem,
+  type EntryPageCursor,
+  type FilteredEntriesResult,
+  type ImpactPreview,
+  type LedgerConfig,
+  LedgerError,
+  type LedgerOverview,
+  type ProjectSummary,
+  type SaveExpenseInput,
+  type SaveIncomeInput,
+  type SaveRefundInput,
+  type UpdateEntryInput,
+  type UpdateProjectInput,
+} from '../ledger/types';
+import { migrateDatabase } from './migrate';
+import {
+  exportRawLedgerData,
+  getCashSummary,
+  getEarliestEntryDate,
+  getEntryDetail,
+  getEntryListItem,
+  getLedgerConfig,
+  getLedgerOverview,
+  getProjectSummary,
+  listProjectExpenses,
+  listProjectSummaries,
+  listProjectTimelineEntries,
+  queryFilteredEntries,
+} from './queries';
+import { type SqlConnection } from './sqlite';
+
+export type LedgerStoreOptions = {
+  nowMs?: () => number;
+  getToday?: () => string;
+  generateId?: () => string;
+};
+
+type RawEntryRow = {
+  id: string;
+  kind: EntryKind;
+  title: string;
+  amount_cents: number;
+  project_id: string | null;
+  refund_of: string | null;
+  quantity: number;
+  merchant: string | null;
+  note: string | null;
+  occurred_on: string;
+  created_at: number;
+  updated_at: number;
+};
+
+type RawProjectRow = {
+  id: string;
+  name: string;
+  budget_cents: number;
+  archived_at: number | null;
+  created_at: number;
+  updated_at: number;
+};
+
+function defaultGenerateId(): string {
+  const cryptoObj = globalThis.crypto as { randomUUID?: () => string } | undefined;
+  if (cryptoObj && typeof cryptoObj.randomUUID === 'function') {
+    return cryptoObj.randomUUID();
+  }
+  const part = () => Math.floor(Math.random() * 0x10000).toString(16).padStart(4, '0');
+  return `${part()}${part()}-${part()}-4${part().slice(1)}-8${part().slice(1)}-${part()}${part()}${part()}`;
+}
+
+export class LedgerStore {
+  private readonly conn: SqlConnection;
+  private readonly nowMs: () => number;
+  private readonly getToday: () => string;
+  private readonly generateId: () => string;
+  private queue: Promise<unknown> = Promise.resolve();
+  private revision = 0;
+  private initialized = false;
+  private readonly listeners = new Set<(revision: number) => void>();
+
+  constructor(conn: SqlConnection, options: LedgerStoreOptions = {}) {
+    this.conn = conn;
+    this.nowMs = options.nowMs ?? (() => Date.now());
+    this.getToday = options.getToday ?? (() => getTodayDateString());
+    this.generateId = options.generateId ?? defaultGenerateId;
+  }
+
+  getRevision(): number {
+    return this.revision;
+  }
+
+  subscribe(listener: (revision: number) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private bumpRevision(): void {
+    this.revision += 1;
+    for (const listener of this.listeners) {
+      listener(this.revision);
+    }
+  }
+
+  /**
+   * Serializes all reads and writes on the single SQLite connection so no
+   * concurrent query can interleave with a running transaction.
+   */
+  private enqueue<T>(task: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(task, task);
+    this.queue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  async init(): Promise<void> {
+    await this.enqueue(async () => {
+      if (this.initialized) return;
+      await migrateDatabase(this.conn);
+      this.initialized = true;
+    });
+  }
+
+  async close(): Promise<void> {
+    await this.enqueue(async () => {
+      await this.conn.closeAsync();
+      this.initialized = false;
+    });
+  }
+
+  private async requireLedger(): Promise<LedgerConfig> {
+    const config = await getLedgerConfig(this.conn);
+    if (!config) {
+      throw new LedgerError('NOT_INITIALIZED', '账本尚未完成初始资金设置');
+    }
+    return config;
+  }
+
+  private async verifyConsistency(): Promise<void> {
+    const fkIssues = await this.conn.getAllAsync<Record<string, unknown>>('PRAGMA foreign_key_check;');
+    if (fkIssues.length > 0) {
+      throw new LedgerError('CONSISTENCY_ERROR', '数据库外键完整性校验失败，本次修改已回滚');
+    }
+    const summary = await getCashSummary(this.conn);
+    if (!summary) {
+      throw new LedgerError('CONSISTENCY_ERROR', '缺少账本配置记录，本次修改已回滚');
+    }
+  }
+
+  // ---- Reads ----
+
+  async getLedgerConfig(): Promise<LedgerConfig | null> {
+    return this.enqueue(() => getLedgerConfig(this.conn));
+  }
+
+  async getOverview(): Promise<LedgerOverview | null> {
+    return this.enqueue(() => getLedgerOverview(this.conn));
+  }
+
+  async listProjects(status: 'all' | 'active' | 'archived' = 'all'): Promise<ProjectSummary[]> {
+    return this.enqueue(() => listProjectSummaries(this.conn, status));
+  }
+
+  async getProject(projectId: string): Promise<ProjectSummary | null> {
+    return this.enqueue(() => getProjectSummary(this.conn, projectId));
+  }
+
+  async listProjectExpenses(projectId: string): Promise<EntryListItem[]> {
+    return this.enqueue(() => listProjectExpenses(this.conn, projectId));
+  }
+
+  async listProjectTimeline(projectId: string): Promise<EntryListItem[]> {
+    return this.enqueue(() => listProjectTimelineEntries(this.conn, projectId));
+  }
+
+  async queryEntries(
+    filter: EntryFilter = {},
+    cursor: EntryPageCursor | null = null,
+    pageSize = 50,
+  ): Promise<FilteredEntriesResult> {
+    return this.enqueue(() => queryFilteredEntries(this.conn, filter, cursor, pageSize));
+  }
+
+  async getEntryDetail(entryId: string): Promise<EntryDetail | null> {
+    return this.enqueue(() => getEntryDetail(this.conn, entryId));
+  }
+
+  async getEarliestEntryDate(): Promise<string | null> {
+    return this.enqueue(() => getEarliestEntryDate(this.conn));
+  }
+
+  async exportBackupDocument(): Promise<BackupDocumentV1> {
+    return this.enqueue(async () => {
+      const raw = await exportRawLedgerData(this.conn);
+      if (!raw.ledger) {
+        throw new LedgerError('NOT_INITIALIZED', '账本尚未完成开户，无法导出备份');
+      }
+      return {
+        format: 'project-ledger-backup',
+        version: 1,
+        exportedAt: new Date(this.nowMs()).toISOString(),
+        currency: 'CNY',
+        ledger: raw.ledger,
+        projects: raw.projects,
+        entries: raw.entries,
+      };
+    });
+  }
+
+  // ---- Ledger Opening ----
+
+  async initializeLedger(input: { openingCents: number; openedOn?: string }): Promise<LedgerConfig> {
+    const result = await this.enqueue(async () => {
+      assertValidCents(input.openingCents, { allowZero: true, label: '初始资金' });
+      const today = this.getToday();
+      const openedOn = input.openedOn ?? today;
+      validateOpeningDate(openedOn, null, today);
+
+      await this.conn.withTransactionAsync(async () => {
+        const existing = await getLedgerConfig(this.conn);
+        if (existing) {
+          throw new LedgerError('ALREADY_INITIALIZED', '账本已完成初始设置，请在设置页修改初始资金');
+        }
+        await this.conn.runAsync(
+          `INSERT INTO ledger (id, opening_cents, opened_on, currency) VALUES (1, ?, ?, 'CNY');`,
+          [input.openingCents, openedOn],
+        );
+        await this.verifyConsistency();
+      });
+
+      const created = await getLedgerConfig(this.conn);
+      if (!created) {
+        throw new LedgerError('CONSISTENCY_ERROR', '初始化账本失败');
+      }
+      return created;
+    });
+    this.bumpRevision();
+    return result;
+  }
+
+  async previewUpdateOpeningLedger(input: {
+    openingCents: number;
+    openedOn?: string;
+  }): Promise<ImpactPreview> {
+    return this.enqueue(async () => {
+      assertValidCents(input.openingCents, { allowZero: true, label: '初始资金' });
+      const summary = await getCashSummary(this.conn);
+      if (!summary) {
+        throw new LedgerError('NOT_INITIALIZED', '账本尚未初始化');
+      }
+      const earliest = await getEarliestEntryDate(this.conn);
+      const openedOn = input.openedOn ?? summary.ledger.openedOn;
+      validateOpeningDate(openedOn, earliest, this.getToday());
+
+      const delta = input.openingCents - summary.ledger.openingCents;
+      return buildImpactPreview({
+        currentBalanceCents: summary.balanceCents,
+        balanceDeltaCents: delta,
+        projectChanges: [],
+      });
+    });
+  }
+
+  async updateOpeningLedger(input: {
+    openingCents: number;
+    openedOn?: string;
+  }): Promise<LedgerConfig> {
+    const result = await this.enqueue(async () => {
+      assertValidCents(input.openingCents, { allowZero: true, label: '初始资金' });
+      const today = this.getToday();
+
+      await this.conn.withTransactionAsync(async () => {
+        const existing = await this.requireLedger();
+        const earliest = await getEarliestEntryDate(this.conn);
+        const nextOpenedOn = input.openedOn ?? existing.openedOn;
+        validateOpeningDate(nextOpenedOn, earliest, today);
+
+        await this.conn.runAsync(
+          `UPDATE ledger SET opening_cents = ?, opened_on = ? WHERE id = 1;`,
+          [input.openingCents, nextOpenedOn],
+        );
+        await this.verifyConsistency();
+      });
+
+      return this.requireLedger();
+    });
+    this.bumpRevision();
+    return result;
+  }
+
+  // ---- Projects ----
+
+  async createProject(input: CreateProjectInput): Promise<ProjectSummary> {
+    const { name, budgetCents } = validateProjectFields(input.name, input.budgetCents);
+    const id = input.id?.trim() || this.generateId();
+
+    const result = await this.enqueue(async () => {
+      let createdNew = false;
+
+      await this.conn.withTransactionAsync(async () => {
+        await this.requireLedger();
+        const existing = await this.conn.getFirstAsync<RawProjectRow>(
+          'SELECT id, name, budget_cents, archived_at, created_at, updated_at FROM projects WHERE id = ?;',
+          [id],
+        );
+        if (existing) {
+          if (existing.name === name && existing.budget_cents === budgetCents) {
+            return;
+          }
+          throw new LedgerError('CONFLICT', '存在相同编号但内容不同的项目记录，请重试');
+        }
+
+        const now = this.nowMs();
+        await this.conn.runAsync(
+          `INSERT INTO projects (id, name, budget_cents, archived_at, created_at, updated_at)
+           VALUES (?, ?, ?, NULL, ?, ?);`,
+          [id, name, budgetCents, now, now],
+        );
+        createdNew = true;
+        await this.verifyConsistency();
+      });
+
+      const summary = await getProjectSummary(this.conn, id);
+      if (!summary) {
+        throw new LedgerError('CONSISTENCY_ERROR', '项目保存后读取失败');
+      }
+      return { summary, createdNew };
+    });
+
+    if (result.createdNew) {
+      this.bumpRevision();
+    }
+    return result.summary;
+  }
+
+  async updateProject(input: UpdateProjectInput): Promise<ProjectSummary> {
+    const { name, budgetCents } = validateProjectFields(input.name, input.budgetCents);
+
+    const summary = await this.enqueue(async () => {
+      await this.conn.withTransactionAsync(async () => {
+        await this.requireLedger();
+        const existing = await this.conn.getFirstAsync<RawProjectRow>(
+          'SELECT id, name, budget_cents, archived_at, created_at, updated_at FROM projects WHERE id = ?;',
+          [input.id],
+        );
+        if (!existing) {
+          throw new LedgerError('NOT_FOUND', '项目不存在或已被移除');
+        }
+        await this.conn.runAsync(
+          'UPDATE projects SET name = ?, budget_cents = ?, updated_at = ? WHERE id = ?;',
+          [name, budgetCents, this.nowMs(), input.id],
+        );
+        await this.verifyConsistency();
+      });
+
+      const updated = await getProjectSummary(this.conn, input.id);
+      if (!updated) {
+        throw new LedgerError('CONSISTENCY_ERROR', '项目更新后读取失败');
+      }
+      return updated;
+    });
+
+    this.bumpRevision();
+    return summary;
+  }
+
+  async setProjectArchived(projectId: string, archived: boolean): Promise<ProjectSummary> {
+    const summary = await this.enqueue(async () => {
+      await this.conn.withTransactionAsync(async () => {
+        await this.requireLedger();
+        const existing = await this.conn.getFirstAsync<RawProjectRow>(
+          'SELECT id, name, budget_cents, archived_at, created_at, updated_at FROM projects WHERE id = ?;',
+          [projectId],
+        );
+        if (!existing) {
+          throw new LedgerError('NOT_FOUND', '项目不存在');
+        }
+        const now = this.nowMs();
+        await this.conn.runAsync(
+          'UPDATE projects SET archived_at = ?, updated_at = ? WHERE id = ?;',
+          [archived ? now : null, now, projectId],
+        );
+        await this.verifyConsistency();
+      });
+
+      const updated = await getProjectSummary(this.conn, projectId);
+      if (!updated) {
+        throw new LedgerError('CONSISTENCY_ERROR', '项目状态更新后读取失败');
+      }
+      return updated;
+    });
+
+    this.bumpRevision();
+    return summary;
+  }
+
+  // ---- Expense / Income / Refund Previews & Saves ----
+
+  private resolveEffectiveOpenedOn(
+    currentOpenedOn: string,
+    occurredOn: string,
+    autoExtendOpenedOn: boolean | undefined,
+  ): string {
+    if (
+      autoExtendOpenedOn &&
+      compareDateStrings(occurredOn, currentOpenedOn) < 0
+    ) {
+      return occurredOn;
+    }
+    return currentOpenedOn;
+  }
+
+  async previewSaveExpense(input: Omit<SaveExpenseInput, 'id'>): Promise<ImpactPreview> {
+    return this.enqueue(async () => {
+      const summary = await getCashSummary(this.conn);
+      if (!summary) {
+        throw new LedgerError('NOT_INITIALIZED', '账本尚未初始化');
+      }
+      assertValidCents(input.amountCents, { allowZero: false, label: '实付总额' });
+      const effectiveOpenedOn = this.resolveEffectiveOpenedOn(
+        summary.ledger.openedOn,
+        input.occurredOn,
+        input.autoExtendOpenedOn,
+      );
+      validateOccurredOn(input.occurredOn, effectiveOpenedOn, this.getToday());
+
+      const projectChanges = [];
+      if (input.projectId !== null) {
+        const project = await getProjectSummary(this.conn, input.projectId);
+        if (!project) {
+          throw new LedgerError('NOT_FOUND', '所选项目不存在');
+        }
+        if (project.archivedAt !== null) {
+          throw new LedgerError('PROJECT_ARCHIVED', '已归档项目不能新增支出，请先恢复该项目');
+        }
+        projectChanges.push({
+          projectId: project.id,
+          projectName: project.name,
+          budgetCents: project.budgetCents,
+          currentCostCents: project.costCents,
+          costDeltaCents: input.amountCents,
+        });
+      }
+
+      return buildImpactPreview({
+        currentBalanceCents: summary.balanceCents,
+        balanceDeltaCents: -input.amountCents,
+        projectChanges,
+      });
+    });
+  }
+
+  async saveExpense(input: SaveExpenseInput): Promise<EntryListItem> {
+    const id = normalizeRequiredText(input.id, '记录编号', 64);
+    const title = normalizeRequiredText(input.title, '物品或费用名称', 80);
+    assertValidCents(input.amountCents, { allowZero: false, label: '实付总额' });
+    const quantity = normalizeQuantity(input.quantity);
+    const merchant = normalizeOptionalText(input.merchant, '商家', 60);
+    const note = normalizeOptionalText(input.note, '备注', 200);
+    const projectId = input.projectId ?? null;
+
+    const result = await this.enqueue(async () => {
+      let inserted = false;
+
+      await this.conn.withTransactionAsync(async () => {
+        const ledger = await this.requireLedger();
+        const effectiveOpenedOn = this.resolveEffectiveOpenedOn(
+          ledger.openedOn,
+          input.occurredOn,
+          input.autoExtendOpenedOn,
+        );
+        validateOccurredOn(input.occurredOn, effectiveOpenedOn, this.getToday());
+        if (effectiveOpenedOn !== ledger.openedOn) {
+          await this.conn.runAsync('UPDATE ledger SET opened_on = ? WHERE id = 1;', [
+            effectiveOpenedOn,
+          ]);
+        }
+
+        const existing = await this.conn.getFirstAsync<RawEntryRow>(
+          'SELECT * FROM entries WHERE id = ?;',
+          [id],
+        );
+        if (existing) {
+          if (
+            existing.kind === 'expense' &&
+            existing.title === title &&
+            existing.amount_cents === input.amountCents &&
+            existing.project_id === projectId &&
+            existing.quantity === quantity &&
+            existing.merchant === merchant &&
+            existing.note === note &&
+            existing.occurred_on === input.occurredOn
+          ) {
+            return;
+          }
+          throw new LedgerError('CONFLICT', '该记账请求已存在但内容不一致，请刷新后重试');
+        }
+
+        if (projectId !== null) {
+          const project = await this.conn.getFirstAsync<RawProjectRow>(
+            'SELECT id, name, budget_cents, archived_at, created_at, updated_at FROM projects WHERE id = ?;',
+            [projectId],
+          );
+          if (!project) {
+            throw new LedgerError('NOT_FOUND', '所选项目不存在');
+          }
+          if (project.archived_at !== null) {
+            throw new LedgerError('PROJECT_ARCHIVED', '已归档项目不能新增支出，请先恢复该项目');
+          }
+        }
+
+        const now = this.nowMs();
+        await this.conn.runAsync(
+          `INSERT INTO entries (
+             id, kind, title, amount_cents, project_id, refund_of,
+             quantity, merchant, note, occurred_on, created_at, updated_at
+           ) VALUES (?, 'expense', ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?);`,
+          [id, title, input.amountCents, projectId, quantity, merchant, note, input.occurredOn, now, now],
+        );
+        inserted = true;
+        await this.verifyConsistency();
+      });
+
+      const saved = await getEntryListItem(this.conn, id);
+      if (!saved) {
+        throw new LedgerError('CONSISTENCY_ERROR', '支出保存后读取失败');
+      }
+      return { saved, inserted };
+    });
+
+    if (result.inserted) {
+      this.bumpRevision();
+    }
+    return result.saved;
+  }
+
+  async previewSaveIncome(input: Omit<SaveIncomeInput, 'id'>): Promise<ImpactPreview> {
+    return this.enqueue(async () => {
+      const summary = await getCashSummary(this.conn);
+      if (!summary) {
+        throw new LedgerError('NOT_INITIALIZED', '账本尚未初始化');
+      }
+      assertValidCents(input.amountCents, { allowZero: false, label: '实收金额' });
+      const effectiveOpenedOn = this.resolveEffectiveOpenedOn(
+        summary.ledger.openedOn,
+        input.occurredOn,
+        input.autoExtendOpenedOn,
+      );
+      validateOccurredOn(input.occurredOn, effectiveOpenedOn, this.getToday());
+
+      return buildImpactPreview({
+        currentBalanceCents: summary.balanceCents,
+        balanceDeltaCents: input.amountCents,
+        projectChanges: [],
+      });
+    });
+  }
+
+  async saveIncome(input: SaveIncomeInput): Promise<EntryListItem> {
+    const id = normalizeRequiredText(input.id, '记录编号', 64);
+    const title = normalizeRequiredText(input.title, '收入来源', 80);
+    assertValidCents(input.amountCents, { allowZero: false, label: '实收金额' });
+    const merchant = normalizeOptionalText(input.merchant, '付款方', 60);
+    const note = normalizeOptionalText(input.note, '备注', 200);
+
+    const result = await this.enqueue(async () => {
+      let inserted = false;
+
+      await this.conn.withTransactionAsync(async () => {
+        const ledger = await this.requireLedger();
+        const effectiveOpenedOn = this.resolveEffectiveOpenedOn(
+          ledger.openedOn,
+          input.occurredOn,
+          input.autoExtendOpenedOn,
+        );
+        validateOccurredOn(input.occurredOn, effectiveOpenedOn, this.getToday());
+        if (effectiveOpenedOn !== ledger.openedOn) {
+          await this.conn.runAsync('UPDATE ledger SET opened_on = ? WHERE id = 1;', [
+            effectiveOpenedOn,
+          ]);
+        }
+
+        const existing = await this.conn.getFirstAsync<RawEntryRow>(
+          'SELECT * FROM entries WHERE id = ?;',
+          [id],
+        );
+        if (existing) {
+          if (
+            existing.kind === 'income' &&
+            existing.title === title &&
+            existing.amount_cents === input.amountCents &&
+            existing.merchant === merchant &&
+            existing.note === note &&
+            existing.occurred_on === input.occurredOn
+          ) {
+            return;
+          }
+          throw new LedgerError('CONFLICT', '该收入请求已存在但内容不一致，请刷新后重试');
+        }
+
+        const now = this.nowMs();
+        await this.conn.runAsync(
+          `INSERT INTO entries (
+             id, kind, title, amount_cents, project_id, refund_of,
+             quantity, merchant, note, occurred_on, created_at, updated_at
+           ) VALUES (?, 'income', ?, ?, NULL, NULL, 1, ?, ?, ?, ?, ?);`,
+          [id, title, input.amountCents, merchant, note, input.occurredOn, now, now],
+        );
+        inserted = true;
+        await this.verifyConsistency();
+      });
+
+      const saved = await getEntryListItem(this.conn, id);
+      if (!saved) {
+        throw new LedgerError('CONSISTENCY_ERROR', '收入保存后读取失败');
+      }
+      return { saved, inserted };
+    });
+
+    if (result.inserted) {
+      this.bumpRevision();
+    }
+    return result.saved;
+  }
+
+  async previewSaveRefund(input: Omit<SaveRefundInput, 'id'>): Promise<ImpactPreview> {
+    return this.enqueue(async () => {
+      const summary = await getCashSummary(this.conn);
+      if (!summary) {
+        throw new LedgerError('NOT_INITIALIZED', '账本尚未初始化');
+      }
+      assertValidCents(input.amountCents, { allowZero: false, label: '退款金额' });
+      validateOccurredOn(input.occurredOn, summary.ledger.openedOn, this.getToday());
+
+      const orig = await getEntryDetail(this.conn, input.refundOf);
+      if (!orig || orig.entry.kind !== 'expense') {
+        throw new LedgerError('NOT_FOUND', '未找到对应的原支出记录');
+      }
+      if (compareDateStrings(input.occurredOn, orig.entry.occurredOn) < 0) {
+        throw new LedgerError(
+          'REFUND_BEFORE_ORIGINAL',
+          `退款日期不能早于原支出日期（${orig.entry.occurredOn}）`,
+        );
+      }
+      if (input.amountCents > orig.refundableRemainingCents) {
+        throw new LedgerError(
+          'REFUND_EXCEEDS_ORIGINAL',
+          `退款金额超过剩余可退额度（最多可退 ${formatCents(orig.refundableRemainingCents)}）`,
+        );
+      }
+
+      const projectChanges = [];
+      if (orig.entry.projectId) {
+        const project = await getProjectSummary(this.conn, orig.entry.projectId);
+        if (project) {
+          projectChanges.push({
+            projectId: project.id,
+            projectName: project.name,
+            budgetCents: project.budgetCents,
+            currentCostCents: project.costCents,
+            costDeltaCents: -input.amountCents,
+          });
+        }
+      }
+
+      return buildImpactPreview({
+        currentBalanceCents: summary.balanceCents,
+        balanceDeltaCents: input.amountCents,
+        projectChanges,
+      });
+    });
+  }
+
+  async saveRefund(input: SaveRefundInput): Promise<EntryListItem> {
+    const id = normalizeRequiredText(input.id, '记录编号', 64);
+    const title = normalizeRequiredText(input.title, '退款说明', 80);
+    assertValidCents(input.amountCents, { allowZero: false, label: '退款金额' });
+    const note = normalizeOptionalText(input.note, '备注', 200);
+
+    const result = await this.enqueue(async () => {
+      let inserted = false;
+
+      await this.conn.withTransactionAsync(async () => {
+        const ledger = await this.requireLedger();
+        validateOccurredOn(input.occurredOn, ledger.openedOn, this.getToday());
+
+        const existing = await this.conn.getFirstAsync<RawEntryRow>(
+          'SELECT * FROM entries WHERE id = ?;',
+          [id],
+        );
+        if (existing) {
+          if (
+            existing.kind === 'refund' &&
+            existing.refund_of === input.refundOf &&
+            existing.title === title &&
+            existing.amount_cents === input.amountCents &&
+            existing.note === note &&
+            existing.occurred_on === input.occurredOn
+          ) {
+            return;
+          }
+          throw new LedgerError('CONFLICT', '该退款请求已存在但内容不一致，请刷新后重试');
+        }
+
+        const original = await this.conn.getFirstAsync<RawEntryRow>(
+          'SELECT * FROM entries WHERE id = ?;',
+          [input.refundOf],
+        );
+        if (!original || original.kind !== 'expense') {
+          throw new LedgerError('NOT_FOUND', '未找到可关联的原支出记录');
+        }
+        if (compareDateStrings(input.occurredOn, original.occurred_on) < 0) {
+          throw new LedgerError(
+            'REFUND_BEFORE_ORIGINAL',
+            `退款日期不能早于原支出日期（${original.occurred_on}）`,
+          );
+        }
+
+        const agg = await this.conn.getFirstAsync<{ total_refunded: number }>(
+          `SELECT COALESCE(SUM(amount_cents), 0) AS total_refunded
+           FROM entries WHERE kind = 'refund' AND refund_of = ?;`,
+          [original.id],
+        );
+        const alreadyRefunded = agg?.total_refunded ?? 0;
+        const remainingRefundable = original.amount_cents - alreadyRefunded;
+        if (input.amountCents > remainingRefundable) {
+          throw new LedgerError(
+            'REFUND_EXCEEDS_ORIGINAL',
+            `累计退款不能超过原支出实付金额（当前最多可退 ${formatCents(Math.max(0, remainingRefundable))}）`,
+          );
+        }
+
+        const now = this.nowMs();
+        await this.conn.runAsync(
+          `INSERT INTO entries (
+             id, kind, title, amount_cents, project_id, refund_of,
+             quantity, merchant, note, occurred_on, created_at, updated_at
+           ) VALUES (?, 'refund', ?, ?, NULL, ?, 1, NULL, ?, ?, ?, ?);`,
+          [id, title, input.amountCents, original.id, note, input.occurredOn, now, now],
+        );
+        inserted = true;
+        await this.verifyConsistency();
+      });
+
+      const saved = await getEntryListItem(this.conn, id);
+      if (!saved) {
+        throw new LedgerError('CONSISTENCY_ERROR', '退款保存后读取失败');
+      }
+      return { saved, inserted };
+    });
+
+    if (result.inserted) {
+      this.bumpRevision();
+    }
+    return result.saved;
+  }
+
+  // ---- Update & Delete ----
+
+  private async computeUpdatePreviewLocked(input: UpdateEntryInput): Promise<{
+    existing: RawEntryRow;
+    preview: ImpactPreview;
+    resolvedProjectId: string | null;
+    resolvedQuantity: number;
+    resolvedMerchant: string | null;
+    resolvedNote: string | null;
+    resolvedTitle: string;
+    nextOpenedOn: string | null;
+  }> {
+    const summary = await getCashSummary(this.conn);
+    if (!summary) {
+      throw new LedgerError('NOT_INITIALIZED', '账本尚未初始化');
+    }
+
+    const existing = await this.conn.getFirstAsync<RawEntryRow>(
+      'SELECT * FROM entries WHERE id = ?;',
+      [input.id],
+    );
+    if (!existing) {
+      throw new LedgerError('NOT_FOUND', '流水记录不存在或已被删除');
+    }
+
+    const label =
+      existing.kind === 'expense'
+        ? '物品或费用名称'
+        : existing.kind === 'income'
+          ? '收入来源'
+          : '退款说明';
+    const resolvedTitle = normalizeRequiredText(input.title, label, 80);
+    assertValidCents(input.amountCents, { allowZero: false, label: '金额' });
+    const allowAutoExtend = existing.kind !== 'refund' && input.autoExtendOpenedOn;
+    const effectiveOpenedOn = this.resolveEffectiveOpenedOn(
+      summary.ledger.openedOn,
+      input.occurredOn,
+      allowAutoExtend,
+    );
+    validateOccurredOn(input.occurredOn, effectiveOpenedOn, this.getToday());
+
+    const resolvedNote = normalizeOptionalText(input.note, '备注', 200);
+    const resolvedMerchant =
+      existing.kind === 'refund'
+        ? null
+        : normalizeOptionalText(input.merchant, existing.kind === 'income' ? '付款方' : '商家', 60);
+    const resolvedQuantity =
+      existing.kind === 'expense' ? normalizeQuantity(input.quantity) : 1;
+
+    let resolvedProjectId: string | null = null;
+    let balanceDeltaCents = 0;
+    const projectChanges: Array<{
+      projectId: string;
+      projectName: string;
+      budgetCents: number;
+      currentCostCents: number;
+      costDeltaCents: number;
+    }> = [];
+
+    if (existing.kind === 'expense') {
+      resolvedProjectId = input.projectId !== undefined ? input.projectId : existing.project_id;
+
+      const refundStats = await this.conn.getFirstAsync<{
+        total_refunded: number;
+        earliest_refund: string | null;
+      }>(
+        `SELECT COALESCE(SUM(amount_cents), 0) AS total_refunded,
+                MIN(occurred_on) AS earliest_refund
+         FROM entries WHERE kind = 'refund' AND refund_of = ?;`,
+        [existing.id],
+      );
+      const totalRefunded = refundStats?.total_refunded ?? 0;
+      const earliestRefund = refundStats?.earliest_refund ?? null;
+
+      if (input.amountCents < totalRefunded) {
+        throw new LedgerError(
+          'REFUND_EXCEEDS_ORIGINAL',
+          `实付金额不能低于已退金额（已退 ${formatCents(totalRefunded)}）`,
+        );
+      }
+      if (earliestRefund && compareDateStrings(input.occurredOn, earliestRefund) > 0) {
+        throw new LedgerError(
+          'REFUND_BEFORE_ORIGINAL',
+          `原支出日期不能晚于最早退款日期（${earliestRefund}）`,
+        );
+      }
+
+      if (resolvedProjectId !== null) {
+        const targetProject = await getProjectSummary(this.conn, resolvedProjectId);
+        if (!targetProject) {
+          throw new LedgerError('NOT_FOUND', '目标项目不存在');
+        }
+        if (targetProject.archivedAt !== null && resolvedProjectId !== existing.project_id) {
+          throw new LedgerError('PROJECT_ARCHIVED', '不能将支出移入已归档项目，请先恢复该项目');
+        }
+      }
+
+      // Old cash impact: -existing.amount_cents; New cash impact: -input.amountCents
+      balanceDeltaCents = existing.amount_cents - input.amountCents;
+
+      const oldProjectId = existing.project_id;
+      const newProjectId = resolvedProjectId;
+
+      if (oldProjectId === newProjectId) {
+        if (newProjectId !== null) {
+          const p = await getProjectSummary(this.conn, newProjectId);
+          if (p) {
+            projectChanges.push({
+              projectId: p.id,
+              projectName: p.name,
+              budgetCents: p.budgetCents,
+              currentCostCents: p.costCents,
+              costDeltaCents: input.amountCents - existing.amount_cents,
+            });
+          }
+        }
+      } else {
+        // Moving expense from oldProjectId -> newProjectId moves BOTH expense and its linked refunds.
+        const oldNetCost = existing.amount_cents - totalRefunded;
+        const newNetCost = input.amountCents - totalRefunded;
+
+        if (oldProjectId !== null) {
+          const oldProj = await getProjectSummary(this.conn, oldProjectId);
+          if (oldProj) {
+            projectChanges.push({
+              projectId: oldProj.id,
+              projectName: oldProj.name,
+              budgetCents: oldProj.budgetCents,
+              currentCostCents: oldProj.costCents,
+              costDeltaCents: -oldNetCost,
+            });
+          }
+        }
+        if (newProjectId !== null) {
+          const newProj = await getProjectSummary(this.conn, newProjectId);
+          if (newProj) {
+            projectChanges.push({
+              projectId: newProj.id,
+              projectName: newProj.name,
+              budgetCents: newProj.budgetCents,
+              currentCostCents: newProj.costCents,
+              costDeltaCents: newNetCost,
+            });
+          }
+        }
+      }
+    } else if (existing.kind === 'income') {
+      balanceDeltaCents = input.amountCents - existing.amount_cents;
+    } else {
+      // refund
+      const original = existing.refund_of
+        ? await this.conn.getFirstAsync<RawEntryRow>('SELECT * FROM entries WHERE id = ?;', [
+            existing.refund_of,
+          ])
+        : null;
+      if (!original || original.kind !== 'expense') {
+        throw new LedgerError('NOT_FOUND', '关联的原支出记录不存在');
+      }
+      if (compareDateStrings(input.occurredOn, original.occurred_on) < 0) {
+        throw new LedgerError(
+          'REFUND_BEFORE_ORIGINAL',
+          `退款日期不能早于原支出日期（${original.occurred_on}）`,
+        );
+      }
+
+      const otherRefundsRow = await this.conn.getFirstAsync<{ other_refunds: number }>(
+        `SELECT COALESCE(SUM(amount_cents), 0) AS other_refunds
+         FROM entries WHERE kind = 'refund' AND refund_of = ? AND id <> ?;`,
+        [original.id, existing.id],
+      );
+      const otherRefunds = otherRefundsRow?.other_refunds ?? 0;
+      const maxForThisRefund = original.amount_cents - otherRefunds;
+      if (input.amountCents > maxForThisRefund) {
+        throw new LedgerError(
+          'REFUND_EXCEEDS_ORIGINAL',
+          `累计退款不能超过原支出实付金额（本笔最多可填 ${formatCents(Math.max(0, maxForThisRefund))}）`,
+        );
+      }
+
+      balanceDeltaCents = input.amountCents - existing.amount_cents;
+      if (original.project_id !== null) {
+        const proj = await getProjectSummary(this.conn, original.project_id);
+        if (proj) {
+          // Reducing a refund INCREASES project cost; increasing a refund DECREASES project cost.
+          projectChanges.push({
+            projectId: proj.id,
+            projectName: proj.name,
+            budgetCents: proj.budgetCents,
+            currentCostCents: proj.costCents,
+            costDeltaCents: existing.amount_cents - input.amountCents,
+          });
+        }
+      }
+    }
+
+    const preview = buildImpactPreview({
+      currentBalanceCents: summary.balanceCents,
+      balanceDeltaCents,
+      projectChanges,
+    });
+
+    return {
+      existing,
+      preview,
+      resolvedProjectId,
+      resolvedQuantity,
+      resolvedMerchant,
+      resolvedNote,
+      resolvedTitle,
+      nextOpenedOn:
+        effectiveOpenedOn !== summary.ledger.openedOn ? effectiveOpenedOn : null,
+    };
+  }
+
+  async previewUpdateEntry(input: UpdateEntryInput): Promise<ImpactPreview> {
+    return this.enqueue(async () => {
+      const computed = await this.computeUpdatePreviewLocked(input);
+      return computed.preview;
+    });
+  }
+
+  async updateEntry(input: UpdateEntryInput): Promise<EntryListItem> {
+    const saved = await this.enqueue(async () => {
+      await this.conn.withTransactionAsync(async () => {
+        const computed = await this.computeUpdatePreviewLocked(input);
+        if (computed.nextOpenedOn) {
+          await this.conn.runAsync('UPDATE ledger SET opened_on = ? WHERE id = 1;', [
+            computed.nextOpenedOn,
+          ]);
+        }
+        const now = this.nowMs();
+        await this.conn.runAsync(
+          `UPDATE entries
+           SET title = ?, amount_cents = ?, project_id = ?, quantity = ?,
+               merchant = ?, note = ?, occurred_on = ?, updated_at = ?
+           WHERE id = ?;`,
+          [
+            computed.resolvedTitle,
+            input.amountCents,
+            computed.resolvedProjectId,
+            computed.resolvedQuantity,
+            computed.resolvedMerchant,
+            computed.resolvedNote,
+            input.occurredOn,
+            now,
+            input.id,
+          ],
+        );
+        await this.verifyConsistency();
+      });
+
+      const updated = await getEntryListItem(this.conn, input.id);
+      if (!updated) {
+        throw new LedgerError('CONSISTENCY_ERROR', '修改保存后读取失败');
+      }
+      return updated;
+    });
+
+    this.bumpRevision();
+    return saved;
+  }
+
+  private async computeDeletePreviewLocked(entryId: string): Promise<{
+    existing: EntryListItem;
+    preview: ImpactPreview;
+  }> {
+    const summary = await getCashSummary(this.conn);
+    if (!summary) {
+      throw new LedgerError('NOT_INITIALIZED', '账本尚未初始化');
+    }
+    const existing = await getEntryListItem(this.conn, entryId);
+    if (!existing) {
+      throw new LedgerError('NOT_FOUND', '流水记录不存在或已被删除');
+    }
+
+    if (existing.kind === 'expense' && existing.refundCount > 0) {
+      throw new LedgerError(
+        'HAS_LINKED_REFUNDS',
+        `该支出已有 ${existing.refundCount} 笔关联退款，不能直接删除，请先更正或删除关联退款`,
+      );
+    }
+
+    const balanceDeltaCents = -existing.cashDeltaCents;
+    const projectChanges = [];
+    if (existing.effectiveProjectId !== null && existing.costDeltaCents !== 0) {
+      const proj = await getProjectSummary(this.conn, existing.effectiveProjectId);
+      if (proj) {
+        projectChanges.push({
+          projectId: proj.id,
+          projectName: proj.name,
+          budgetCents: proj.budgetCents,
+          currentCostCents: proj.costCents,
+          costDeltaCents: -existing.costDeltaCents,
+        });
+      }
+    }
+
+    const preview = buildImpactPreview({
+      currentBalanceCents: summary.balanceCents,
+      balanceDeltaCents,
+      projectChanges,
+    });
+    return { existing, preview };
+  }
+
+  async previewDeleteEntry(entryId: string): Promise<ImpactPreview> {
+    return this.enqueue(async () => {
+      const computed = await this.computeDeletePreviewLocked(entryId);
+      return computed.preview;
+    });
+  }
+
+  async deleteEntry(entryId: string): Promise<void> {
+    await this.enqueue(async () => {
+      await this.conn.withTransactionAsync(async () => {
+        await this.computeDeletePreviewLocked(entryId);
+        await this.conn.runAsync('DELETE FROM entries WHERE id = ?;', [entryId]);
+        await this.verifyConsistency();
+      });
+    });
+    this.bumpRevision();
+  }
+
+  // ---- Backup Restore ----
+
+  async restoreFromBackup(rawDoc: unknown): Promise<LedgerOverview> {
+    const validated = validateBackupDocument(rawDoc, { todayStr: this.getToday() });
+    const doc = validated.document;
+
+    const overview = await this.enqueue(async () => {
+      await this.conn.withTransactionAsync(async () => {
+        // Delete in FK-safe order: refunds -> remaining entries -> projects -> ledger
+        await this.conn.runAsync("DELETE FROM entries WHERE kind = 'refund';");
+        await this.conn.runAsync('DELETE FROM entries;');
+        await this.conn.runAsync('DELETE FROM projects;');
+        await this.conn.runAsync('DELETE FROM ledger;');
+
+        await this.conn.runAsync(
+          `INSERT INTO ledger (id, opening_cents, opened_on, currency)
+           VALUES (1, ?, ?, 'CNY');`,
+          [doc.ledger.openingCents, doc.ledger.openedOn],
+        );
+
+        for (const p of doc.projects) {
+          await this.conn.runAsync(
+            `INSERT INTO projects (id, name, budget_cents, archived_at, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?);`,
+            [p.id, p.name, p.budgetCents, p.archivedAt, p.createdAt, p.updatedAt],
+          );
+        }
+
+        // Insert non-refund entries first so refund foreign keys always resolve
+        const nonRefunds = doc.entries.filter(e => e.kind !== 'refund');
+        const refunds = doc.entries.filter(e => e.kind === 'refund');
+
+        for (const e of [...nonRefunds, ...refunds]) {
+          await this.conn.runAsync(
+            `INSERT INTO entries (
+               id, kind, title, amount_cents, project_id, refund_of,
+               quantity, merchant, note, occurred_on, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+            [
+              e.id,
+              e.kind,
+              e.title,
+              e.amountCents,
+              e.projectId,
+              e.refundOf,
+              e.quantity,
+              e.merchant,
+              e.note,
+              e.occurredOn,
+              e.createdAt,
+              e.updatedAt,
+            ],
+          );
+        }
+
+        await this.verifyConsistency();
+
+        const restoredSummary = await getCashSummary(this.conn);
+        if (!restoredSummary || restoredSummary.balanceCents !== validated.expectedBalanceCents) {
+          throw new LedgerError(
+            'CONSISTENCY_ERROR',
+            '恢复后余额核对不一致，已回滚并保留原账本',
+          );
+        }
+      });
+
+      const restored = await getLedgerOverview(this.conn);
+      if (!restored) {
+        throw new LedgerError('CONSISTENCY_ERROR', '恢复后读取账本失败');
+      }
+      return restored;
+    });
+
+    this.bumpRevision();
+    return overview;
+  }
+}

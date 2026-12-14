@@ -1,0 +1,96 @@
+name: Build Unsigned iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+jobs:
+  build-ios-ipa:
+    name: Build Unsigned Release IPA (iOS)
+    runs-on: macos-26
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck and ledger tests
+        run: |
+          npm run typecheck
+          npm test
+
+      - name: Print Xcode & CocoaPods versions
+        run: |
+          xcodebuild -version
+          pod --version
+
+      - name: Prebuild iOS native project
+        run: npx expo prebuild --platform ios --clean --no-install
+
+      - name: Ensure iOS deployment target >= 16.4 for @expo/ui
+        run: |
+          node -e '
+            const fs = require("fs");
+            const file = "ios/Podfile.properties.json";
+            const props = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+            const current = parseFloat(props["ios.deploymentTarget"] || "0");
+            if (!Number.isFinite(current) || current < 16.4) {
+              props["ios.deploymentTarget"] = "16.4";
+              fs.writeFileSync(file, JSON.stringify(props, null, 2) + "\n");
+            }
+            console.log("Podfile.properties.json:", props);
+          '
+
+      - name: Install CocoaPods dependencies
+        run: |
+          cd ios
+          pod install --repo-update
+
+      - name: Archive unsigned Release iOS app
+        run: |
+          set -euo pipefail
+          export NODE_BINARY="$(command -v node)"
+          WORKSPACE=$(ls -d ios/*.xcworkspace | head -n 1)
+          SCHEME=$(basename "$WORKSPACE" .xcworkspace)
+          echo "Archiving workspace=$WORKSPACE scheme=$SCHEME"
+          xcodebuild \
+            -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -archivePath "$PWD/build/$SCHEME.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            archive
+
+      - name: Package unsigned .ipa
+        run: |
+          set -euo pipefail
+          APP_PATH=$(ls -d build/*.xcarchive/Products/Applications/*.app | head -n 1)
+          echo "Packaging app=$APP_PATH"
+          rm -rf build/ipa
+          mkdir -p build/ipa/Payload
+          cp -R "$APP_PATH" build/ipa/Payload/
+          (cd build/ipa && zip -qry "../ProjectLedger-unsigned.ipa" Payload)
+          ls -lh build/ProjectLedger-unsigned.ipa
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ProjectLedger-unsigned-ipa
+          path: build/ProjectLedger-unsigned.ipa
+          retention-days: 30

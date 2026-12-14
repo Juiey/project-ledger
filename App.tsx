@@ -1,20 +1,29 @@
 import { StatusBar } from 'expo-status-bar';
-import { StyleSheet, Text, View } from 'react-native';
+import { Platform, PlatformColor, StyleSheet, useColorScheme } from 'react-native';
+import { GestureHandlerRootView } from 'react-native-gesture-handler';
+import { SafeAreaProvider } from 'react-native-safe-area-context';
+
+import { LedgerApp } from './src/ui/LedgerApp';
 
 export default function App() {
+  const colorScheme = useColorScheme();
+  const rootBackground =
+    Platform.OS === 'ios'
+      ? PlatformColor('systemGroupedBackground')
+      : colorScheme === 'dark'
+        ? '#000000'
+        : '#F2F2F7';
+
   return (
-    <View style={styles.container}>
-      <Text>Open up App.tsx to start working on your app!</Text>
-      <StatusBar style="auto" />
-    </View>
+    <GestureHandlerRootView style={[styles.screen, { backgroundColor: rootBackground }]}>
+      <SafeAreaProvider>
+        <StatusBar style="auto" />
+        <LedgerApp />
+      </SafeAreaProvider>
+    </GestureHandlerRootView>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
-    flex: 1,
-    backgroundColor: '#fff',
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
+  screen: { flex: 1 },
 });

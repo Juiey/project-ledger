@@ -1,0 +1,438 @@
+import {
+  Button,
+  HStack,
+  Image,
+  LabeledContent,
+  ProgressView,
+  Spacer,
+  Text,
+  VStack,
+} from '@expo/ui/swift-ui';
+import {
+  accessibilityElement,
+  accessibilityLabel,
+  buttonBorderShape,
+  buttonStyle,
+  controlSize,
+  disabled,
+  font,
+  foregroundStyle,
+  labelStyle,
+  lineLimit,
+  monospacedDigit,
+  padding,
+  progressViewStyle,
+  tint,
+} from '@expo/ui/swift-ui/modifiers';
+import { isGlassEffectAPIAvailable, isLiquidGlassAvailable } from 'expo-glass-effect';
+
+const supportsLiquidGlass = isGlassEffectAPIAvailable() && isLiquidGlassAvailable();
+
+import { formatChineseDate } from '../../ledger/dates';
+import {
+  formatCents,
+  formatEntryAmount,
+  formatUnitPrice,
+} from '../../ledger/money';
+import { entryKindLabel, formatBudgetStatusText } from '../../ledger/rules';
+import {
+  type EntryListItem,
+  type ImpactPreview,
+  type ProjectSummary,
+} from '../../ledger/types';
+import { useIsLargeText } from './useLedgerData';
+
+export function ProjectProgressRow({ project }: { project: ProjectSummary }) {
+  const isLargeText = useIsLargeText();
+  const isOverBudget = project.overBudgetCents > 0;
+  const isNearLimit = !isOverBudget && project.usagePercent >= 85;
+  const isArchived = project.archivedAt !== null;
+
+  const progressTint = isArchived
+    ? 'gray'
+    : isOverBudget
+      ? 'red'
+      : isNearLimit
+        ? 'orange'
+        : 'blue';
+
+  const statusText = formatBudgetStatusText(project);
+  const ratioText = `${formatCents(project.costCents)} / ${formatCents(project.budgetCents)}`;
+
+  const voiceOverSummary = [
+    project.name,
+    isArchived ? '已归档' : '进行中',
+    isOverBudget
+      ? `超出预算 ${formatCents(project.overBudgetCents)}，已用 ${project.usagePercent}%`
+      : `预算剩余 ${formatCents(project.remainingCents)}，已用 ${project.usagePercent}%`,
+    `净成本 ${formatCents(project.costCents)}，预算 ${formatCents(project.budgetCents)}`,
+  ].join('，');
+
+  return (
+    <VStack
+      alignment="leading"
+      spacing={6}
+      modifiers={[
+        padding({ vertical: 4 }),
+        accessibilityElement('ignore'),
+        accessibilityLabel(voiceOverSummary),
+      ]}>
+      {isLargeText ? (
+        <VStack alignment="leading" spacing={4}>
+          <HStack spacing={6}>
+            <Text modifiers={[font({ textStyle: 'headline' }), lineLimit(2)]}>
+              {project.name}
+            </Text>
+            {isArchived ? (
+              <Text
+                modifiers={[
+                  font({ textStyle: 'caption', weight: 'medium' }),
+                  foregroundStyle({ type: 'hierarchical', style: 'secondary' }),
+                ]}>
+                已归档
+              </Text>
+            ) : null}
+          </HStack>
+          <HStack spacing={4}>
+            {isOverBudget ? (
+              <Image
+                systemName="exclamationmark.triangle.fill"
+                modifiers={[font({ textStyle: 'caption' }), foregroundStyle('red')]}
+              />
+            ) : null}
+            <Text
+              modifiers={[
+                font({ textStyle: 'subheadline', weight: isOverBudget ? 'semibold' : 'regular' }),
+                monospacedDigit(),
+                foregroundStyle(
+                  isOverBudget ? 'red' : { type: 'hierarchical', style: 'secondary' },
+                ),
+              ]}>
+              {statusText}
+            </Text>
+          </HStack>
+        </VStack>
+      ) : (
+        <HStack alignment="firstTextBaseline" spacing={8}>
+          <HStack spacing={6}>
+            <Text modifiers={[font({ textStyle: 'headline' }), lineLimit(2)]}>
+              {project.name}
+            </Text>
+            {isArchived ? (
+              <Text
+                modifiers={[
+                  font({ textStyle: 'caption', weight: 'medium' }),
+                  foregroundStyle({ type: 'hierarchical', style: 'secondary' }),
+                ]}>
+                已归档
+              </Text>
+            ) : null}
+          </HStack>
+          <Spacer />
+          <HStack spacing={4}>
+            {isOverBudget ? (
+              <Image
+                systemName="exclamationmark.triangle.fill"
+                modifiers={[font({ textStyle: 'caption' }), foregroundStyle('red')]}
+              />
+            ) : null}
+            <Text
+              modifiers={[
+                font({ textStyle: 'subheadline', weight: isOverBudget ? 'semibold' : 'regular' }),
+                monospacedDigit(),
+                foregroundStyle(
+                  isOverBudget ? 'red' : { type: 'hierarchical', style: 'secondary' },
+                ),
+              ]}>
+              {statusText}
+            </Text>
+          </HStack>
+        </HStack>
+      )}
+
+      <ProgressView
+        value={project.progressValue}
+        modifiers={[progressViewStyle('linear'), tint(progressTint)]}
+      />
+
+      <HStack spacing={8}>
+        <Text
+          modifiers={[
+            font({ textStyle: 'footnote' }),
+            monospacedDigit(),
+            foregroundStyle({ type: 'hierarchical', style: 'secondary' }),
+          ]}>
+          {ratioText}
+        </Text>
+        <Spacer />
+        <Text
+          modifiers={[
+            font({ textStyle: 'footnote' }),
+            monospacedDigit(),
+            foregroundStyle({ type: 'hierarchical', style: 'tertiary' }),
+          ]}>
+          {project.expenseCount} 笔购买
+        </Text>
+      </HStack>
+    </VStack>
+  );
+}
+
+export function EntryRow({
+  entry,
+  mode = 'timeline',
+  todayStr,
+  hideProjectName = false,
+}: {
+  entry: EntryListItem;
+  mode?: 'timeline' | 'purchase';
+  todayStr?: string;
+  hideProjectName?: boolean;
+}) {
+  const isLargeText = useIsLargeText();
+  const isPositive = entry.kind === 'income' || entry.kind === 'refund';
+  const kindText = entryKindLabel(entry.kind);
+
+  const primaryAmount =
+    mode === 'purchase'
+      ? formatCents(entry.netCostCents)
+      : formatEntryAmount(entry.amountCents, entry.kind);
+
+  const amountStyle =
+    mode === 'purchase'
+      ? entry.isFullyRefunded
+        ? ({ type: 'hierarchical', style: 'secondary' } as const)
+        : ('primary' as const)
+      : isPositive
+        ? ('green' as const)
+        : ('primary' as const);
+
+  const scopeLabel =
+    entry.kind === 'income'
+      ? '共享资金'
+      : entry.effectiveProjectName
+        ? entry.effectiveProjectArchived
+          ? `${entry.effectiveProjectName}（已归档）`
+          : entry.effectiveProjectName
+        : '非项目';
+
+  const subtitleParts: string[] = [];
+  if (mode === 'purchase') {
+    subtitleParts.push(formatChineseDate(entry.occurredOn, todayStr));
+    if (entry.quantity > 1) {
+      const avg = formatUnitPrice(entry.amountCents, entry.quantity);
+      subtitleParts.push(avg ? `${entry.quantity} 件 · ${avg}` : `${entry.quantity} 件`);
+    }
+    if (entry.merchant) {
+      subtitleParts.push(entry.merchant);
+    }
+  } else {
+    subtitleParts.push(kindText);
+    if (!hideProjectName || entry.kind === 'income') {
+      subtitleParts.push(scopeLabel);
+    }
+    if (entry.kind === 'refund' && entry.originalTitle) {
+      subtitleParts.push(`原单：${entry.originalTitle}`);
+    } else if (entry.merchant) {
+      subtitleParts.push(entry.merchant);
+    }
+    subtitleParts.push(formatChineseDate(entry.occurredOn, todayStr));
+  }
+
+  const secondaryAmountLine =
+    entry.kind === 'expense' && entry.refundedCents > 0
+      ? mode === 'purchase'
+        ? `实付 ${formatCents(entry.amountCents)} · 已退 ${formatCents(entry.refundedCents)}`
+        : entry.isFullyRefunded
+          ? '已全退'
+          : `净成本 ${formatCents(entry.netCostCents)}`
+      : null;
+
+  const voiceOverText = [
+    entry.title,
+    kindText,
+    scopeLabel,
+    primaryAmount,
+    entry.isFullyRefunded ? '已全退' : secondaryAmountLine ?? '',
+    formatChineseDate(entry.occurredOn, todayStr),
+  ]
+    .filter(Boolean)
+    .join('，');
+
+  const titleLine = (
+    <HStack spacing={6}>
+      <Text modifiers={[font({ textStyle: 'body', weight: 'medium' }), lineLimit(2)]}>
+        {entry.title}
+      </Text>
+      {entry.isFullyRefunded ? (
+        <Text
+          modifiers={[
+            font({ textStyle: 'caption', weight: 'medium' }),
+            foregroundStyle('green'),
+          ]}>
+          已全退
+        </Text>
+      ) : null}
+    </HStack>
+  );
+
+  const amountBlock = (
+    <VStack alignment={isLargeText ? 'leading' : 'trailing'} spacing={2}>
+      <Text
+        modifiers={[
+          font({ textStyle: 'body', weight: 'semibold' }),
+          monospacedDigit(),
+          foregroundStyle(amountStyle),
+        ]}>
+        {primaryAmount}
+      </Text>
+      {secondaryAmountLine ? (
+        <Text
+          modifiers={[
+            font({ textStyle: 'caption' }),
+            monospacedDigit(),
+            foregroundStyle({ type: 'hierarchical', style: 'secondary' }),
+          ]}>
+          {secondaryAmountLine}
+        </Text>
+      ) : null}
+    </VStack>
+  );
+
+  return (
+    <VStack
+      alignment="leading"
+      spacing={4}
+      modifiers={[
+        padding({ vertical: 3 }),
+        accessibilityElement('ignore'),
+        accessibilityLabel(voiceOverText),
+      ]}>
+      {isLargeText ? (
+        <>
+          {titleLine}
+          {amountBlock}
+          <Text
+            modifiers={[
+              font({ textStyle: 'footnote' }),
+              foregroundStyle({ type: 'hierarchical', style: 'secondary' }),
+              lineLimit(2),
+            ]}>
+            {subtitleParts.join(' · ')}
+          </Text>
+        </>
+      ) : (
+        <HStack alignment="top" spacing={10}>
+          <VStack alignment="leading" spacing={3}>
+            {titleLine}
+            <Text
+              modifiers={[
+                font({ textStyle: 'footnote' }),
+                foregroundStyle({ type: 'hierarchical', style: 'secondary' }),
+                lineLimit(2),
+              ]}>
+              {subtitleParts.join(' · ')}
+            </Text>
+          </VStack>
+          <Spacer />
+          {amountBlock}
+        </HStack>
+      )}
+    </VStack>
+  );
+}
+
+export function ImpactSummaryRows({ preview }: { preview: ImpactPreview }) {
+  const isNegative = preview.projectedBalanceCents < 0;
+
+  return (
+    <>
+      <LabeledContent label="记后资金余额">
+        <VStack alignment="trailing" spacing={2}>
+          <Text
+            modifiers={[
+              font({ textStyle: 'body', weight: 'semibold' }),
+              monospacedDigit(),
+              foregroundStyle(isNegative ? 'red' : 'primary'),
+            ]}>
+            {formatCents(preview.projectedBalanceCents)}
+          </Text>
+          {isNegative ? (
+            <Text
+              modifiers={[
+                font({ textStyle: 'caption' }),
+                monospacedDigit(),
+                foregroundStyle('red'),
+              ]}>
+              资金缺口 {formatCents(preview.cashShortfallCents)}
+            </Text>
+          ) : null}
+        </VStack>
+      </LabeledContent>
+
+      {preview.affectedProjects.map(proj => {
+        const over = proj.overBudgetCents > 0;
+        return (
+          <LabeledContent key={proj.projectId} label={`${proj.projectName} · 预算剩余`}>
+            <VStack alignment="trailing" spacing={2}>
+              <Text
+                modifiers={[
+                  font({ textStyle: 'body', weight: 'semibold' }),
+                  monospacedDigit(),
+                  foregroundStyle(over ? 'red' : 'primary'),
+                ]}>
+                {over
+                  ? `超出 ${formatCents(proj.overBudgetCents)}`
+                  : formatCents(proj.projectedRemainingCents)}
+              </Text>
+              <Text
+                modifiers={[
+                  font({ textStyle: 'caption' }),
+                  monospacedDigit(),
+                  foregroundStyle(over ? 'red' : { type: 'hierarchical', style: 'secondary' }),
+                ]}>
+                预计已用 {proj.usagePercent}%
+              </Text>
+            </VStack>
+          </LabeledContent>
+        );
+      })}
+    </>
+  );
+}
+
+/**
+ * Native SwiftUI floating quick-add button anchored at bottomTrailing above the system tab bar.
+ * Uses iOS 26 Liquid Glass (`glassProminent`) when available and `borderedProminent` otherwise.
+ */
+export function FloatingAddButton({
+  label = '记一笔',
+  accessibilityText = label,
+  isDisabled = false,
+  onPress,
+}: {
+  label?: string;
+  accessibilityText?: string;
+  isDisabled?: boolean;
+  onPress: () => void;
+}) {
+  return (
+    <VStack modifiers={[padding({ trailing: 20, bottom: 16 })]}>
+      <Button
+        label={label}
+        systemImage="plus"
+        onPress={onPress}
+        modifiers={[
+          font({ textStyle: 'title3', weight: 'semibold' }),
+          buttonStyle(supportsLiquidGlass ? 'glassProminent' : 'borderedProminent'),
+          buttonBorderShape('circle'),
+          controlSize('extraLarge'),
+          labelStyle('iconOnly'),
+          tint('blue'),
+          accessibilityLabel(accessibilityText),
+          disabled(isDisabled),
+        ]}
+      />
+    </VStack>
+  );
+}

@@ -1,0 +1,491 @@
+import {
+  Button,
+  ContentUnavailableView,
+  Divider,
+  HStack,
+  LabeledContent,
+  List,
+  Menu,
+  NavigationLink,
+  Picker,
+  ProgressView,
+  Section,
+  Spacer,
+  Text,
+  Toolbar,
+  ToolbarItem,
+  useNativeState,
+  VStack,
+  ZStack,
+} from '@expo/ui/swift-ui';
+import {
+  accessibilityLabel,
+  buttonStyle,
+  disabled,
+  font,
+  foregroundStyle,
+  labelStyle,
+  listStyle,
+  monospacedDigit,
+  navigationBarTitleDisplayMode,
+  navigationTitle,
+  padding,
+  pickerStyle,
+  refreshable,
+  searchable,
+  tag,
+} from '@expo/ui/swift-ui/modifiers';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+
+import { type LedgerStore } from '../../db/ledger-store';
+import {
+  type DatePreset,
+  formatDaySectionHeader,
+  getTodayDateString,
+  resolveDatePresetRange,
+} from '../../ledger/dates';
+import { formatCashDelta, formatCents } from '../../ledger/money';
+import {
+  type EntryFilter,
+  type EntryKind,
+  type EntryListItem,
+  type EntryPageCursor,
+  type FilteredEntriesResult,
+  type ProjectSummary,
+} from '../../ledger/types';
+import { EntryRow, FloatingAddButton } from '../shared/LedgerRows.ios';
+import {
+  entryRoute,
+  getErrorMessage,
+  type LedgerUiActions,
+  useStoreRevision,
+} from '../shared/useLedgerData';
+
+const PAGE_SIZE = 50;
+const PROJECT_FILTER_ALL = '__all__';
+const PROJECT_FILTER_NONE = '__none__';
+
+type EntriesScreenProps = {
+  store: LedgerStore;
+  actions: LedgerUiActions;
+  onPreloadEntries?: (entries: EntryListItem[]) => void;
+  onPreloadProjects?: (projects: ProjectSummary[]) => void;
+};
+
+function groupByDate(items: EntryListItem[]): Array<{ date: string; entries: EntryListItem[] }> {
+  const groups: Array<{ date: string; entries: EntryListItem[] }> = [];
+  for (const item of items) {
+    const last = groups[groups.length - 1];
+    if (last && last.date === item.occurredOn) {
+      last.entries.push(item);
+    } else {
+      groups.push({ date: item.occurredOn, entries: [item] });
+    }
+  }
+  return groups;
+}
+
+export function EntriesScreen({
+  store,
+  actions,
+  onPreloadEntries,
+  onPreloadProjects,
+}: EntriesScreenProps) {
+  const revision = useStoreRevision(store);
+  const searchState = useNativeState('');
+  const [searchText, setSearchText] = useState('');
+  const [kindFilter, setKindFilter] = useState<EntryKind | 'all'>('all');
+  const [datePreset, setDatePreset] = useState<DatePreset>('all');
+  const [projectFilter, setProjectFilter] = useState<string>(PROJECT_FILTER_ALL);
+
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [result, setResult] = useState<FilteredEntriesResult | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const reqIdRef = useRef(0);
+
+  const todayStr = getTodayDateString();
+
+  const activeFilter: EntryFilter = useMemo(() => {
+    const range = resolveDatePresetRange(datePreset, todayStr);
+    let projectId: string | null | undefined;
+    if (projectFilter === PROJECT_FILTER_NONE) {
+      projectId = null;
+    } else if (projectFilter !== PROJECT_FILTER_ALL) {
+      projectId = projectFilter;
+    }
+    return {
+      search: searchText.trim() || undefined,
+      kind: kindFilter,
+      projectId,
+      startDate: range.startDate,
+      endDate: range.endDate,
+    };
+  }, [datePreset, kindFilter, projectFilter, searchText, todayStr]);
+
+  const hasActiveFilter =
+    searchText.trim().length > 0 ||
+    kindFilter !== 'all' ||
+    datePreset !== 'all' ||
+    projectFilter !== PROJECT_FILTER_ALL;
+
+  const loadInitial = useCallback(async () => {
+    const reqId = ++reqIdRef.current;
+    setError(null);
+    try {
+      const [projList, page] = await Promise.all([
+        store.listProjects('all'),
+        store.queryEntries(activeFilter, null, PAGE_SIZE),
+      ]);
+      if (reqId !== reqIdRef.current) return;
+      setProjects(projList);
+      setResult(page);
+      onPreloadProjects?.(projList.slice(0, 12));
+      onPreloadEntries?.(page.items.slice(0, 20));
+    } catch (err) {
+      if (reqId !== reqIdRef.current) return;
+      setError(getErrorMessage(err, '读取流水列表失败'));
+    } finally {
+      if (reqId === reqIdRef.current) {
+        setLoading(false);
+        setLoadingMore(false);
+      }
+    }
+  }, [activeFilter, onPreloadEntries, onPreloadProjects, store]);
+
+  useEffect(() => {
+    void loadInitial();
+  }, [loadInitial, revision]);
+
+  const handleLoadMore = useCallback(async () => {
+    if (!result?.hasMore || !result.nextCursor || loadingMore) return;
+    const reqId = reqIdRef.current;
+    const cursor: EntryPageCursor = result.nextCursor;
+    setLoadingMore(true);
+    try {
+      const nextPage = await store.queryEntries(activeFilter, cursor, PAGE_SIZE);
+      if (reqId !== reqIdRef.current) return;
+      setResult(prev => {
+        if (!prev) return nextPage;
+        const existingIds = new Set(prev.items.map(i => i.id));
+        const appended = nextPage.items.filter(i => !existingIds.has(i.id));
+        return {
+          ...nextPage,
+          items: [...prev.items, ...appended],
+        };
+      });
+    } catch (err) {
+      if (reqId === reqIdRef.current) {
+        setError(getErrorMessage(err, '加载更多流水失败'));
+      }
+    } finally {
+      if (reqId === reqIdRef.current) {
+        setLoadingMore(false);
+      }
+    }
+  }, [activeFilter, loadingMore, result, store]);
+
+  const handleResetFilters = useCallback(() => {
+    searchState.set('');
+    setSearchText('');
+    setKindFilter('all');
+    setDatePreset('all');
+    setProjectFilter(PROJECT_FILTER_ALL);
+  }, [searchState]);
+
+  const filterSummaryChips = useMemo(() => {
+    const parts: string[] = [];
+    if (kindFilter !== 'all') {
+      parts.push(kindFilter === 'expense' ? '仅支出' : kindFilter === 'income' ? '仅收入' : '仅退款');
+    }
+    if (datePreset !== 'all') {
+      parts.push(
+        datePreset === 'thisMonth'
+          ? '本月'
+          : datePreset === 'lastMonth'
+            ? '上月'
+            : '近 30 天',
+      );
+    }
+    if (projectFilter === PROJECT_FILTER_NONE) {
+      parts.push('非项目');
+    } else if (projectFilter !== PROJECT_FILTER_ALL) {
+      const match = projects.find(p => p.id === projectFilter);
+      if (match) parts.push(match.name);
+    }
+    if (searchText.trim().length > 0) {
+      parts.push(`“${searchText.trim()}”`);
+    }
+    return parts.join(' · ');
+  }, [datePreset, kindFilter, projectFilter, projects, searchText]);
+
+  const grouped = useMemo(() => groupByDate(result?.items ?? []), [result?.items]);
+
+  const toolbarContent = (
+    <Toolbar.Content>
+      <ToolbarItem placement="topBarTrailing">
+        <Menu
+          label="筛选"
+          systemImage={
+            hasActiveFilter
+              ? 'line.3.horizontal.decrease.circle.fill'
+              : 'line.3.horizontal.decrease.circle'
+          }
+          modifiers={[labelStyle('iconOnly'), accessibilityLabel('筛选流水')]}>
+          <Picker
+            label="类型"
+            selection={kindFilter}
+            onSelectionChange={val => {
+              if (val === 'all' || val === 'expense' || val === 'income' || val === 'refund') {
+                setKindFilter(val);
+              }
+            }}
+            modifiers={[pickerStyle('inline')]}>
+            <Text modifiers={[tag('all')]}>全部类型</Text>
+            <Text modifiers={[tag('expense')]}>仅支出</Text>
+            <Text modifiers={[tag('income')]}>仅收入</Text>
+            <Text modifiers={[tag('refund')]}>仅退款</Text>
+          </Picker>
+
+          <Divider />
+
+          <Picker
+            label="日期范围"
+            selection={datePreset}
+            onSelectionChange={val => {
+              if (
+                val === 'all' ||
+                val === 'thisMonth' ||
+                val === 'lastMonth' ||
+                val === 'last30Days'
+              ) {
+                setDatePreset(val);
+              }
+            }}
+            modifiers={[pickerStyle('inline')]}>
+            <Text modifiers={[tag('all')]}>全部日期</Text>
+            <Text modifiers={[tag('thisMonth')]}>本月</Text>
+            <Text modifiers={[tag('lastMonth')]}>上月</Text>
+            <Text modifiers={[tag('last30Days')]}>近 30 天</Text>
+          </Picker>
+
+          <Divider />
+
+          <Menu label="按归属筛选" systemImage="folder">
+            <Picker
+              label="归属"
+              selection={projectFilter}
+              onSelectionChange={val => {
+                if (typeof val === 'string') {
+                  setProjectFilter(val);
+                }
+              }}
+              modifiers={[pickerStyle('inline')]}>
+              <Text modifiers={[tag(PROJECT_FILTER_ALL)]}>全部归属</Text>
+              <Text modifiers={[tag(PROJECT_FILTER_NONE)]}>非项目与共享资金</Text>
+              {projects.map(p => (
+                <Text key={p.id} modifiers={[tag(p.id)]}>
+                  {p.archivedAt !== null ? `${p.name}（已归档）` : p.name}
+                </Text>
+              ))}
+            </Picker>
+          </Menu>
+
+          {hasActiveFilter ? (
+            <>
+              <Divider />
+              <Button
+                label="清除全部筛选"
+                systemImage="xmark.circle"
+                role="destructive"
+                onPress={handleResetFilters}
+              />
+            </>
+          ) : null}
+        </Menu>
+      </ToolbarItem>
+    </Toolbar.Content>
+  );
+
+  if (loading && !result && !error) {
+    return (
+      <Toolbar modifiers={[navigationTitle('流水'), navigationBarTitleDisplayMode('large')]}>
+        <VStack alignment="center" spacing={12}>
+          <ProgressView />
+          <Text
+            modifiers={[
+              font({ textStyle: 'subheadline' }),
+              foregroundStyle({ type: 'hierarchical', style: 'secondary' }),
+            ]}>
+            正在加载流水…
+          </Text>
+        </VStack>
+        {toolbarContent}
+      </Toolbar>
+    );
+  }
+
+  if (error) {
+    return (
+      <Toolbar modifiers={[navigationTitle('流水'), navigationBarTitleDisplayMode('large')]}>
+        <ContentUnavailableView
+          title="无法读取流水"
+          systemImage="exclamationmark.triangle"
+          description={error}
+          actions={
+            <Button
+              label="重试"
+              onPress={() => {
+                setLoading(true);
+                void loadInitial();
+              }}
+              modifiers={[buttonStyle('borderedProminent')]}
+            />
+          }
+        />
+        {toolbarContent}
+      </Toolbar>
+    );
+  }
+
+  return (
+    <Toolbar modifiers={[navigationTitle('流水'), navigationBarTitleDisplayMode('large')]}>
+      <ZStack
+        alignment="bottomTrailing"
+        modifiers={[
+          searchable(searchState, {
+            prompt: '搜索物品、商家、备注或项目',
+            onChange: setSearchText,
+          }),
+        ]}>
+        <List modifiers={[listStyle('insetGrouped'), refreshable(loadInitial)]}>
+        {hasActiveFilter && result ? (
+          <Section
+            header={
+              <HStack>
+                <Text>筛选小计（{result.totalCount} 笔）</Text>
+                <Spacer />
+                <Button
+                  label="清除"
+                  onPress={handleResetFilters}
+                  modifiers={[font({ textStyle: 'subheadline' })]}
+                />
+              </HStack>
+            }
+            footer={
+              <Text>
+                当前条件：{filterSummaryChips}。筛选只改变列表与小计，不影响总览资金余额。
+              </Text>
+            }>
+            <LabeledContent label="筛选净收支">
+              <Text
+                modifiers={[
+                  font({ textStyle: 'body', weight: 'semibold' }),
+                  monospacedDigit(),
+                  foregroundStyle(
+                    result.filteredNetCashDeltaCents > 0 ? 'green' : 'primary',
+                  ),
+                ]}>
+                {formatCashDelta(result.filteredNetCashDeltaCents)}
+              </Text>
+            </LabeledContent>
+            {result.filteredExpenseCents > 0 ? (
+              <LabeledContent label="筛选支出">
+                <Text modifiers={[monospacedDigit()]}>
+                  −{formatCents(result.filteredExpenseCents)}
+                </Text>
+              </LabeledContent>
+            ) : null}
+            {result.filteredIncomeCents > 0 ? (
+              <LabeledContent label="筛选收入">
+                <Text modifiers={[monospacedDigit(), foregroundStyle('green')]}>
+                  +{formatCents(result.filteredIncomeCents)}
+                </Text>
+              </LabeledContent>
+            ) : null}
+            {result.filteredRefundCents > 0 ? (
+              <LabeledContent label="筛选退款">
+                <Text modifiers={[monospacedDigit(), foregroundStyle('green')]}>
+                  +{formatCents(result.filteredRefundCents)}
+                </Text>
+              </LabeledContent>
+            ) : null}
+          </Section>
+        ) : null}
+
+        {grouped.length === 0 ? (
+          <Section>
+            {hasActiveFilter ? (
+              <ContentUnavailableView
+                title="没有找到匹配的流水"
+                systemImage="magnifyingglass"
+                description="可以换个关键词，或清除筛选条件查看全部记录。"
+                actions={
+                  <Button
+                    label="清除筛选"
+                    onPress={handleResetFilters}
+                    modifiers={[buttonStyle('borderedProminent')]}
+                  />
+                }
+              />
+            ) : (
+              <ContentUnavailableView
+                title="还没有流水记录"
+                systemImage="doc.text"
+                description="购买物品、收到收入或登记退款后，所有记录都会按日期倒序出现在这里。"
+                actions={
+                  <Button
+                    label="记一笔"
+                    onPress={() => actions.openCreateEntry()}
+                    modifiers={[buttonStyle('borderedProminent')]}
+                  />
+                }
+              />
+            )}
+          </Section>
+        ) : (
+          grouped.map((group, index) => (
+            <Section
+              key={group.date}
+              title={formatDaySectionHeader(group.date, todayStr)}
+              footer={
+                !result?.hasMore && index === grouped.length - 1 ? (
+                  <VStack modifiers={[padding({ bottom: 72 })]}>
+                    <Text>{' '}</Text>
+                  </VStack>
+                ) : undefined
+              }>
+              {group.entries.map(entry => (
+                <NavigationLink key={entry.id} value={entryRoute(entry.id)}>
+                  <EntryRow entry={entry} todayStr={todayStr} />
+                </NavigationLink>
+              ))}
+            </Section>
+          ))
+        )}
+
+        {result?.hasMore ? (
+          <Section footer={<VStack modifiers={[padding({ bottom: 72 })]}><Text>{' '}</Text></VStack>}>
+            <Button
+              label={
+                loadingMore
+                  ? '正在加载更多…'
+                  : `加载更多（已显示 ${result.items.length} / ${result.totalCount} 笔）`
+              }
+              onPress={() => void handleLoadMore()}
+              modifiers={[disabled(loadingMore)]}
+            />
+          </Section>
+        ) : null}
+      </List>
+        <FloatingAddButton
+          label="记一笔"
+          accessibilityText="新增流水"
+          onPress={() => actions.openCreateEntry()}
+        />
+      </ZStack>
+      {toolbarContent}
+    </Toolbar>
+  );
+}

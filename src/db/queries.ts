@@ -1,0 +1,617 @@
+import {
+  assertSafeCentsSum,
+  computeProgressValue,
+  computeUsagePercent,
+} from '../ledger/money';
+import { assertLedgerAccountingIdentity, sortOverviewProjects } from '../ledger/rules';
+import {
+  type EntryDetail,
+  type EntryFilter,
+  type EntryKind,
+  type EntryListItem,
+  type EntryPageCursor,
+  type EntryRecord,
+  type FilteredEntriesResult,
+  type LedgerConfig,
+  type LedgerOverview,
+  type ProjectRecord,
+  type ProjectSummary,
+} from '../ledger/types';
+import { type SqlBindValue, type SqlConnection } from './sqlite';
+
+type LedgerRow = {
+  id: 1;
+  opening_cents: number;
+  opened_on: string;
+  currency: 'CNY';
+};
+
+type ProjectSummaryRow = {
+  id: string;
+  name: string;
+  budget_cents: number;
+  archived_at: number | null;
+  created_at: number;
+  updated_at: number;
+  cost_cents: number;
+  expense_count: number;
+  last_occurred_on: string | null;
+  last_activity_at: number | null;
+};
+
+type EntryListRow = {
+  id: string;
+  kind: EntryKind;
+  title: string;
+  amount_cents: number;
+  project_id: string | null;
+  refund_of: string | null;
+  quantity: number;
+  merchant: string | null;
+  note: string | null;
+  occurred_on: string;
+  created_at: number;
+  updated_at: number;
+  effective_project_id: string | null;
+  effective_project_name: string | null;
+  effective_project_archived_at: number | null;
+  cash_delta: number;
+  cost_delta: number;
+  refunded_cents: number;
+  refund_count: number;
+  original_title: string | null;
+  original_amount_cents: number | null;
+  original_occurred_on: string | null;
+};
+
+type CashSummaryRow = {
+  opening_cents: number;
+  opened_on: string;
+  total_income_cents: number;
+  total_expense_cents: number;
+  total_refund_cents: number;
+  all_projects_net_cost_cents: number;
+  non_project_net_expense_cents: number;
+  entry_count: number;
+};
+
+export function escapeLikePattern(term: string): string {
+  return term.replace(/[\\%_]/g, ch => `\\${ch}`);
+}
+
+function mapProjectSummaryRow(row: ProjectSummaryRow): ProjectSummary {
+  const costCents = row.cost_cents;
+  const remainingCents = row.budget_cents - costCents;
+  const overBudgetCents = remainingCents < 0 ? -remainingCents : 0;
+  return {
+    id: row.id,
+    name: row.name,
+    budgetCents: row.budget_cents,
+    archivedAt: row.archived_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    costCents,
+    remainingCents,
+    overBudgetCents,
+    usagePercent: computeUsagePercent(costCents, row.budget_cents),
+    progressValue: computeProgressValue(costCents, row.budget_cents),
+    expenseCount: row.expense_count,
+    lastOccurredOn: row.last_occurred_on,
+    lastActivityAt: row.last_activity_at,
+  };
+}
+
+function mapEntryListRow(row: EntryListRow): EntryListItem {
+  const refundedCents = row.kind === 'expense' ? row.refunded_cents : 0;
+  const netCostCents = row.kind === 'expense' ? row.amount_cents - refundedCents : 0;
+  return {
+    id: row.id,
+    kind: row.kind,
+    title: row.title,
+    amountCents: row.amount_cents,
+    projectId: row.project_id,
+    refundOf: row.refund_of,
+    quantity: row.quantity,
+    merchant: row.merchant,
+    note: row.note,
+    occurredOn: row.occurred_on,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    effectiveProjectId: row.effective_project_id,
+    effectiveProjectName: row.effective_project_name,
+    effectiveProjectArchived: row.effective_project_archived_at !== null,
+    cashDeltaCents: row.cash_delta,
+    costDeltaCents: row.cost_delta,
+    refundedCents,
+    netCostCents,
+    refundCount: row.kind === 'expense' ? row.refund_count : 0,
+    isFullyRefunded: row.kind === 'expense' && refundedCents >= row.amount_cents,
+    originalTitle: row.original_title,
+    originalAmountCents: row.original_amount_cents,
+    originalOccurredOn: row.original_occurred_on,
+  };
+}
+
+const ENTRY_LIST_SELECT_SQL = `
+SELECT
+  e.id,
+  e.kind,
+  e.title,
+  e.amount_cents,
+  e.project_id,
+  e.refund_of,
+  e.quantity,
+  e.merchant,
+  e.note,
+  e.occurred_on,
+  e.created_at,
+  e.updated_at,
+  ef.effective_project_id,
+  p.name AS effective_project_name,
+  p.archived_at AS effective_project_archived_at,
+  ef.cash_delta,
+  ef.cost_delta,
+  COALESCE(ref_agg.refunded_cents, 0) AS refunded_cents,
+  COALESCE(ref_agg.refund_count, 0) AS refund_count,
+  orig.title AS original_title,
+  orig.amount_cents AS original_amount_cents,
+  orig.occurred_on AS original_occurred_on
+FROM entries AS e
+JOIN entry_effects AS ef ON ef.id = e.id
+LEFT JOIN projects AS p ON p.id = ef.effective_project_id
+LEFT JOIN entries AS orig ON orig.id = e.refund_of
+LEFT JOIN (
+  SELECT refund_of, SUM(amount_cents) AS refunded_cents, COUNT(*) AS refund_count
+  FROM entries
+  WHERE kind = 'refund'
+  GROUP BY refund_of
+) AS ref_agg ON ref_agg.refund_of = e.id
+`;
+
+export async function getLedgerConfig(conn: SqlConnection): Promise<LedgerConfig | null> {
+  const row = await conn.getFirstAsync<LedgerRow>(
+    'SELECT id, opening_cents, opened_on, currency FROM ledger WHERE id = 1;',
+  );
+  if (!row) return null;
+  return {
+    id: 1,
+    openingCents: row.opening_cents,
+    openedOn: row.opened_on,
+    currency: row.currency,
+  };
+}
+
+export async function getCashSummary(conn: SqlConnection): Promise<{
+  ledger: LedgerConfig;
+  balanceCents: number;
+  totalIncomeCents: number;
+  totalExpenseCents: number;
+  totalRefundCents: number;
+  netExpenseCents: number;
+  allProjectsNetCostCents: number;
+  nonProjectNetExpenseCents: number;
+  entryCount: number;
+} | null> {
+  const row = await conn.getFirstAsync<CashSummaryRow>(`
+    SELECT
+      l.opening_cents,
+      l.opened_on,
+      COALESCE((SELECT SUM(amount_cents) FROM entries WHERE kind = 'income'), 0) AS total_income_cents,
+      COALESCE((SELECT SUM(amount_cents) FROM entries WHERE kind = 'expense'), 0) AS total_expense_cents,
+      COALESCE((SELECT SUM(amount_cents) FROM entries WHERE kind = 'refund'), 0) AS total_refund_cents,
+      COALESCE((SELECT SUM(cost_delta) FROM entry_effects WHERE effective_project_id IS NOT NULL), 0) AS all_projects_net_cost_cents,
+      COALESCE((SELECT SUM(cost_delta) FROM entry_effects WHERE effective_project_id IS NULL), 0) AS non_project_net_expense_cents,
+      (SELECT COUNT(*) FROM entries) AS entry_count
+    FROM ledger AS l
+    WHERE l.id = 1;
+  `);
+  if (!row) return null;
+
+  const balanceRow = await conn.getFirstAsync<{ balance_cents: number }>(`
+    SELECT opening_cents + COALESCE((SELECT SUM(cash_delta) FROM entry_effects), 0) AS balance_cents
+    FROM ledger
+    WHERE id = 1;
+  `);
+  const balanceCents = balanceRow?.balance_cents ?? row.opening_cents;
+  const netExpenseCents = row.total_expense_cents - row.total_refund_cents;
+
+  assertSafeCentsSum(balanceCents, '资金余额');
+  assertSafeCentsSum(netExpenseCents, '净支出');
+  assertLedgerAccountingIdentity({
+    openingCents: row.opening_cents,
+    totalIncomeCents: row.total_income_cents,
+    totalExpenseCents: row.total_expense_cents,
+    totalRefundCents: row.total_refund_cents,
+    allProjectsNetCostCents: row.all_projects_net_cost_cents,
+    nonProjectNetExpenseCents: row.non_project_net_expense_cents,
+    balanceCents,
+  });
+
+  return {
+    ledger: {
+      id: 1,
+      openingCents: row.opening_cents,
+      openedOn: row.opened_on,
+      currency: 'CNY',
+    },
+    balanceCents,
+    totalIncomeCents: row.total_income_cents,
+    totalExpenseCents: row.total_expense_cents,
+    totalRefundCents: row.total_refund_cents,
+    netExpenseCents,
+    allProjectsNetCostCents: row.all_projects_net_cost_cents,
+    nonProjectNetExpenseCents: row.non_project_net_expense_cents,
+    entryCount: row.entry_count,
+  };
+}
+
+export async function listProjectSummaries(
+  conn: SqlConnection,
+  status: 'all' | 'active' | 'archived' = 'all',
+): Promise<ProjectSummary[]> {
+  let whereClause = '';
+  if (status === 'active') {
+    whereClause = 'WHERE p.archived_at IS NULL';
+  } else if (status === 'archived') {
+    whereClause = 'WHERE p.archived_at IS NOT NULL';
+  }
+
+  const rows = await conn.getAllAsync<ProjectSummaryRow>(`
+    SELECT
+      p.id,
+      p.name,
+      p.budget_cents,
+      p.archived_at,
+      p.created_at,
+      p.updated_at,
+      COALESCE(SUM(ef.cost_delta), 0) AS cost_cents,
+      COALESCE(SUM(CASE WHEN ef.kind = 'expense' THEN 1 ELSE 0 END), 0) AS expense_count,
+      MAX(ef.occurred_on) AS last_occurred_on,
+      MAX(e.created_at) AS last_activity_at
+    FROM projects AS p
+    LEFT JOIN entry_effects AS ef ON ef.effective_project_id = p.id
+    LEFT JOIN entries AS e ON e.id = ef.id
+    ${whereClause}
+    GROUP BY p.id, p.name, p.budget_cents, p.archived_at, p.created_at, p.updated_at
+    ORDER BY
+      (p.archived_at IS NOT NULL) ASC,
+      CASE WHEN MAX(ef.occurred_on) IS NULL THEN 1 ELSE 0 END ASC,
+      MAX(ef.occurred_on) DESC,
+      p.created_at DESC;
+  `);
+
+  return rows.map(mapProjectSummaryRow);
+}
+
+export async function getProjectSummary(
+  conn: SqlConnection,
+  projectId: string,
+): Promise<ProjectSummary | null> {
+  const row = await conn.getFirstAsync<ProjectSummaryRow>(
+    `
+    SELECT
+      p.id,
+      p.name,
+      p.budget_cents,
+      p.archived_at,
+      p.created_at,
+      p.updated_at,
+      COALESCE(SUM(ef.cost_delta), 0) AS cost_cents,
+      COALESCE(SUM(CASE WHEN ef.kind = 'expense' THEN 1 ELSE 0 END), 0) AS expense_count,
+      MAX(ef.occurred_on) AS last_occurred_on,
+      MAX(e.created_at) AS last_activity_at
+    FROM projects AS p
+    LEFT JOIN entry_effects AS ef ON ef.effective_project_id = p.id
+    LEFT JOIN entries AS e ON e.id = ef.id
+    WHERE p.id = ?
+    GROUP BY p.id, p.name, p.budget_cents, p.archived_at, p.created_at, p.updated_at;
+    `,
+    [projectId],
+  );
+  return row ? mapProjectSummaryRow(row) : null;
+}
+
+export async function listRecentEntries(
+  conn: SqlConnection,
+  limit = 3,
+): Promise<EntryListItem[]> {
+  const rows = await conn.getAllAsync<EntryListRow>(
+    `
+    ${ENTRY_LIST_SELECT_SQL}
+    ORDER BY e.occurred_on DESC, e.created_at DESC, e.id DESC
+    LIMIT ?;
+    `,
+    [limit],
+  );
+  return rows.map(mapEntryListRow);
+}
+
+export async function getLedgerOverview(conn: SqlConnection): Promise<LedgerOverview | null> {
+  const summary = await getCashSummary(conn);
+  if (!summary) return null;
+
+  const allProjects = await listProjectSummaries(conn, 'all');
+  const activeProjects = allProjects.filter(p => p.archivedAt === null);
+  const archivedProjectsCount = allProjects.length - activeProjects.length;
+  const activeProjectsRemainingCents = activeProjects.reduce(
+    (sum, p) => sum + Math.max(0, p.remainingCents),
+    0,
+  );
+  const unallocatedCashCents = summary.balanceCents - activeProjectsRemainingCents;
+  const topProjects = sortOverviewProjects(activeProjects).slice(0, 3);
+  const recentEntries = await listRecentEntries(conn, 3);
+
+  return {
+    ...summary,
+    activeProjectsRemainingCents,
+    unallocatedCashCents,
+    activeProjectsCount: activeProjects.length,
+    archivedProjectsCount,
+    topProjects,
+    recentEntries,
+  };
+}
+
+export async function listProjectExpenses(
+  conn: SqlConnection,
+  projectId: string,
+): Promise<EntryListItem[]> {
+  const rows = await conn.getAllAsync<EntryListRow>(
+    `
+    ${ENTRY_LIST_SELECT_SQL}
+    WHERE e.kind = 'expense' AND e.project_id = ?
+    ORDER BY e.occurred_on DESC, e.created_at DESC, e.id DESC;
+    `,
+    [projectId],
+  );
+  return rows.map(mapEntryListRow);
+}
+
+export async function listProjectTimelineEntries(
+  conn: SqlConnection,
+  projectId: string,
+): Promise<EntryListItem[]> {
+  const rows = await conn.getAllAsync<EntryListRow>(
+    `
+    ${ENTRY_LIST_SELECT_SQL}
+    WHERE ef.effective_project_id = ?
+    ORDER BY e.occurred_on DESC, e.created_at DESC, e.id DESC;
+    `,
+    [projectId],
+  );
+  return rows.map(mapEntryListRow);
+}
+
+export async function getEntryListItem(
+  conn: SqlConnection,
+  entryId: string,
+): Promise<EntryListItem | null> {
+  const row = await conn.getFirstAsync<EntryListRow>(
+    `
+    ${ENTRY_LIST_SELECT_SQL}
+    WHERE e.id = ?;
+    `,
+    [entryId],
+  );
+  return row ? mapEntryListRow(row) : null;
+}
+
+export async function getEntryDetail(
+  conn: SqlConnection,
+  entryId: string,
+): Promise<EntryDetail | null> {
+  const entry = await getEntryListItem(conn, entryId);
+  if (!entry) return null;
+
+  let originalEntry: EntryListItem | null = null;
+  let refunds: EntryListItem[] = [];
+
+  if (entry.kind === 'refund' && entry.refundOf) {
+    originalEntry = await getEntryListItem(conn, entry.refundOf);
+  } else if (entry.kind === 'expense') {
+    const refundRows = await conn.getAllAsync<EntryListRow>(
+      `
+      ${ENTRY_LIST_SELECT_SQL}
+      WHERE e.kind = 'refund' AND e.refund_of = ?
+      ORDER BY e.occurred_on DESC, e.created_at DESC, e.id DESC;
+      `,
+      [entry.id],
+    );
+    refunds = refundRows.map(mapEntryListRow);
+  }
+
+  const refundableRemainingCents =
+    entry.kind === 'expense' ? Math.max(0, entry.amountCents - entry.refundedCents) : 0;
+
+  return {
+    entry,
+    originalEntry,
+    refunds,
+    refundableRemainingCents,
+  };
+}
+
+export async function queryFilteredEntries(
+  conn: SqlConnection,
+  filter: EntryFilter = {},
+  cursor: EntryPageCursor | null = null,
+  pageSize = 50,
+): Promise<FilteredEntriesResult> {
+  const baseConditions: string[] = [];
+  const baseParams: SqlBindValue[] = [];
+
+  if (filter.kind && filter.kind !== 'all') {
+    baseConditions.push('e.kind = ?');
+    baseParams.push(filter.kind);
+  }
+
+  if (filter.projectId !== undefined) {
+    if (filter.projectId === null) {
+      baseConditions.push('ef.effective_project_id IS NULL');
+    } else {
+      baseConditions.push('ef.effective_project_id = ?');
+      baseParams.push(filter.projectId);
+    }
+  }
+
+  if (filter.startDate) {
+    baseConditions.push('e.occurred_on >= ?');
+    baseParams.push(filter.startDate);
+  }
+
+  if (filter.endDate) {
+    baseConditions.push('e.occurred_on <= ?');
+    baseParams.push(filter.endDate);
+  }
+
+  const searchTerm = filter.search?.trim() ?? '';
+  if (searchTerm.length > 0) {
+    const pattern = `%${escapeLikePattern(searchTerm)}%`;
+    baseConditions.push(
+      `(e.title LIKE ? ESCAPE '\\' OR COALESCE(e.merchant, '') LIKE ? ESCAPE '\\' OR COALESCE(e.note, '') LIKE ? ESCAPE '\\' OR COALESCE(p.name, '') LIKE ? ESCAPE '\\' OR COALESCE(orig.title, '') LIKE ? ESCAPE '\\')`,
+    );
+    baseParams.push(pattern, pattern, pattern, pattern, pattern);
+  }
+
+  const baseWhere = baseConditions.length > 0 ? `WHERE ${baseConditions.join(' AND ')}` : '';
+
+  const totalsRow = await conn.getFirstAsync<{
+    total_count: number;
+    income_cents: number;
+    expense_cents: number;
+    refund_cents: number;
+    net_cash_delta: number;
+  }>(
+    `
+    SELECT
+      COUNT(*) AS total_count,
+      COALESCE(SUM(CASE WHEN e.kind = 'income' THEN e.amount_cents ELSE 0 END), 0) AS income_cents,
+      COALESCE(SUM(CASE WHEN e.kind = 'expense' THEN e.amount_cents ELSE 0 END), 0) AS expense_cents,
+      COALESCE(SUM(CASE WHEN e.kind = 'refund' THEN e.amount_cents ELSE 0 END), 0) AS refund_cents,
+      COALESCE(SUM(ef.cash_delta), 0) AS net_cash_delta
+    FROM entries AS e
+    JOIN entry_effects AS ef ON ef.id = e.id
+    LEFT JOIN projects AS p ON p.id = ef.effective_project_id
+    LEFT JOIN entries AS orig ON orig.id = e.refund_of
+    ${baseWhere};
+    `,
+    baseParams,
+  );
+
+  const pageConditions = [...baseConditions];
+  const pageParams = [...baseParams];
+  if (cursor) {
+    pageConditions.push(
+      '(e.occurred_on < ? OR (e.occurred_on = ? AND e.created_at < ?) OR (e.occurred_on = ? AND e.created_at = ? AND e.id < ?))',
+    );
+    pageParams.push(
+      cursor.occurredOn,
+      cursor.occurredOn,
+      cursor.createdAt,
+      cursor.occurredOn,
+      cursor.createdAt,
+      cursor.id,
+    );
+  }
+
+  const pageWhere = pageConditions.length > 0 ? `WHERE ${pageConditions.join(' AND ')}` : '';
+  const rows = await conn.getAllAsync<EntryListRow>(
+    `
+    ${ENTRY_LIST_SELECT_SQL}
+    ${pageWhere}
+    ORDER BY e.occurred_on DESC, e.created_at DESC, e.id DESC
+    LIMIT ?;
+    `,
+    [...pageParams, pageSize + 1],
+  );
+
+  const hasMore = rows.length > pageSize;
+  const pageRows = hasMore ? rows.slice(0, pageSize) : rows;
+  const items = pageRows.map(mapEntryListRow);
+  const lastItem = items[items.length - 1];
+  const nextCursor: EntryPageCursor | null =
+    hasMore && lastItem
+      ? {
+          occurredOn: lastItem.occurredOn,
+          createdAt: lastItem.createdAt,
+          id: lastItem.id,
+        }
+      : null;
+
+  return {
+    items,
+    nextCursor,
+    hasMore,
+    totalCount: totalsRow?.total_count ?? 0,
+    filteredIncomeCents: totalsRow?.income_cents ?? 0,
+    filteredExpenseCents: totalsRow?.expense_cents ?? 0,
+    filteredRefundCents: totalsRow?.refund_cents ?? 0,
+    filteredNetCashDeltaCents: totalsRow?.net_cash_delta ?? 0,
+  };
+}
+
+export async function getEarliestEntryDate(conn: SqlConnection): Promise<string | null> {
+  const row = await conn.getFirstAsync<{ earliest: string | null }>(
+    'SELECT MIN(occurred_on) AS earliest FROM entries;',
+  );
+  return row?.earliest ?? null;
+}
+
+export async function exportRawLedgerData(conn: SqlConnection): Promise<{
+  ledger: LedgerConfig | null;
+  projects: ProjectRecord[];
+  entries: EntryRecord[];
+}> {
+  const ledger = await getLedgerConfig(conn);
+  const projectRows = await conn.getAllAsync<{
+    id: string;
+    name: string;
+    budget_cents: number;
+    archived_at: number | null;
+    created_at: number;
+    updated_at: number;
+  }>('SELECT id, name, budget_cents, archived_at, created_at, updated_at FROM projects ORDER BY created_at ASC, id ASC;');
+
+  const entryRows = await conn.getAllAsync<{
+    id: string;
+    kind: EntryKind;
+    title: string;
+    amount_cents: number;
+    project_id: string | null;
+    refund_of: string | null;
+    quantity: number;
+    merchant: string | null;
+    note: string | null;
+    occurred_on: string;
+    created_at: number;
+    updated_at: number;
+  }>(
+    'SELECT id, kind, title, amount_cents, project_id, refund_of, quantity, merchant, note, occurred_on, created_at, updated_at FROM entries ORDER BY occurred_on ASC, created_at ASC, id ASC;',
+  );
+
+  return {
+    ledger,
+    projects: projectRows.map(r => ({
+      id: r.id,
+      name: r.name,
+      budgetCents: r.budget_cents,
+      archivedAt: r.archived_at,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    })),
+    entries: entryRows.map(r => ({
+      id: r.id,
+      kind: r.kind,
+      title: r.title,
+      amountCents: r.amount_cents,
+      projectId: r.project_id,
+      refundOf: r.refund_of,
+      quantity: r.quantity,
+      merchant: r.merchant,
+      note: r.note,
+      occurredOn: r.occurred_on,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    })),
+  };
+}
