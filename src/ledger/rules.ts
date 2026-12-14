@@ -1,10 +1,18 @@
+import { type CurrencyCode, DEFAULT_CURRENCY, isSupportedCurrency } from './currencies';
 import { compareDateStrings, isValidDateString } from './dates';
-import { assertValidCents, computeUsagePercent, formatCents } from './money';
+import {
+  assertValidCents,
+  computeUsagePercent,
+  formatCents,
+  parseExchangeRate,
+} from './money';
 import {
   type EntryKind,
+  type ForeignCurrencyFields,
   type ImpactPreview,
   type ImpactWarning,
   LedgerError,
+  type OptionalForeignCurrencyInput,
   type ProjectImpact,
   type ProjectSummary,
 } from './types';
@@ -42,6 +50,55 @@ export function normalizeQuantity(raw: number | undefined): number {
   return qty;
 }
 
+export function normalizeCurrencyCode(raw: unknown, label = '币种'): CurrencyCode {
+  if (!isSupportedCurrency(raw)) {
+    throw new LedgerError('INVALID_INPUT', `不支持的${label}（${String(raw)}）`);
+  }
+  return raw;
+}
+
+/**
+ * Normalizes optional foreign-currency metadata for an entry.
+ * When omitted or equal to the ledger base currency, clears all three columns to NULL.
+ */
+export function normalizeForeignCurrencyFields(
+  baseCurrency: CurrencyCode,
+  input: OptionalForeignCurrencyInput,
+): ForeignCurrencyFields {
+  const { originalCurrency, originalAmountCents, exchangeRate } = input;
+  if (originalCurrency == null || originalCurrency === baseCurrency) {
+    return {
+      originalCurrency: null,
+      originalAmountCents: null,
+      exchangeRate: null,
+    };
+  }
+
+  const validCurrency = normalizeCurrencyCode(originalCurrency, '原币种');
+  if (originalAmountCents == null) {
+    throw new LedgerError('INVALID_AMOUNT', '使用外币记账时必须填写原币金额');
+  }
+  assertValidCents(originalAmountCents, {
+    allowZero: false,
+    label: '原币金额',
+    currency: validCurrency,
+  });
+
+  if (exchangeRate == null || typeof exchangeRate !== 'string') {
+    throw new LedgerError('INVALID_INPUT', '使用外币记账时必须填写汇率');
+  }
+  const parsedRate = parseExchangeRate(exchangeRate);
+  if (!parsedRate.ok) {
+    throw new LedgerError('INVALID_INPUT', parsedRate.error);
+  }
+
+  return {
+    originalCurrency: validCurrency,
+    originalAmountCents,
+    exchangeRate: parsedRate.normalized,
+  };
+}
+
 export function validateOccurredOn(
   occurredOn: string,
   openedOn: string,
@@ -77,12 +134,16 @@ export function validateOpeningDate(
   }
 }
 
-export function validateProjectFields(name: string, budgetCents: number): {
+export function validateProjectFields(
+  name: string,
+  budgetCents: number,
+  currency: CurrencyCode = DEFAULT_CURRENCY,
+): {
   name: string;
   budgetCents: number;
 } {
   const cleanName = normalizeRequiredText(name, '项目名称', 40);
-  assertValidCents(budgetCents, { allowZero: false, label: '项目预算' });
+  assertValidCents(budgetCents, { allowZero: false, label: '项目预算', currency });
   return { name: cleanName, budgetCents };
 }
 
@@ -123,15 +184,18 @@ export function sortOverviewProjects(projects: ProjectSummary[]): ProjectSummary
     });
 }
 
-export function formatBudgetStatusText(project: {
-  remainingCents: number;
-  overBudgetCents: number;
-  usagePercent: number;
-}): string {
+export function formatBudgetStatusText(
+  project: {
+    remainingCents: number;
+    overBudgetCents: number;
+    usagePercent: number;
+  },
+  currency: CurrencyCode = DEFAULT_CURRENCY,
+): string {
   if (project.overBudgetCents > 0) {
-    return `超出 ${formatCents(project.overBudgetCents)} · 已用 ${project.usagePercent}%`;
+    return `超出 ${formatCents(project.overBudgetCents, currency)} · 已用 ${project.usagePercent}%`;
   }
-  return `剩余 ${formatCents(project.remainingCents)} · 已用 ${project.usagePercent}%`;
+  return `剩余 ${formatCents(project.remainingCents, currency)} · 已用 ${project.usagePercent}%`;
 }
 
 /**
@@ -139,6 +203,7 @@ export function formatBudgetStatusText(project: {
  * Refunds that decrease project cost and increase cash never trigger an over-budget confirmation.
  */
 export function buildImpactPreview(params: {
+  currency?: CurrencyCode;
   currentBalanceCents: number;
   balanceDeltaCents: number;
   projectChanges: Array<{
@@ -149,6 +214,7 @@ export function buildImpactPreview(params: {
     costDeltaCents: number;
   }>;
 }): ImpactPreview {
+  const currency = params.currency ?? DEFAULT_CURRENCY;
   const projectedBalanceCents = params.currentBalanceCents + params.balanceDeltaCents;
   const cashShortfallCents = projectedBalanceCents < 0 ? -projectedBalanceCents : 0;
   const warnings: ImpactWarning[] = [];
@@ -159,14 +225,13 @@ export function buildImpactPreview(params: {
     const overBudgetCents = projectedRemainingCents < 0 ? -projectedRemainingCents : 0;
     const usagePercent = computeUsagePercent(projectedCostCents, change.budgetCents);
 
-    // Only warn when cost actually increases and results in exceeding budget.
     if (change.costDeltaCents > 0 && overBudgetCents > 0) {
       warnings.push({
         kind: 'over_budget',
         projectId: change.projectId,
         projectName: change.projectName,
         amountCents: overBudgetCents,
-        message: `“${change.projectName}”将超出预算 ${formatCents(overBudgetCents)}（已用 ${usagePercent}%）`,
+        message: `“${change.projectName}”将超出预算 ${formatCents(overBudgetCents, currency)}（已用 ${usagePercent}%）`,
       });
     }
 
@@ -182,16 +247,16 @@ export function buildImpactPreview(params: {
     };
   });
 
-  // Only warn on cash shortfall when cash actually decreases and goes negative.
   if (params.balanceDeltaCents < 0 && cashShortfallCents > 0) {
     warnings.push({
       kind: 'negative_balance',
       amountCents: cashShortfallCents,
-      message: `资金余额将为负，资金缺口 ${formatCents(cashShortfallCents)}`,
+      message: `资金余额将为负，资金缺口 ${formatCents(cashShortfallCents, currency)}`,
     });
   }
 
   return {
+    currency,
     currentBalanceCents: params.currentBalanceCents,
     projectedBalanceCents,
     balanceDeltaCents: params.balanceDeltaCents,

@@ -8,6 +8,7 @@ import {
   Image,
   LabeledContent,
   NavigationStack,
+  Picker,
   Section,
   Text,
   TextField,
@@ -25,12 +26,21 @@ import {
   monospacedDigit,
   navigationBarTitleDisplayMode,
   navigationTitle,
+  pickerStyle,
   submitLabel,
+  tag,
 } from '@expo/ui/swift-ui/modifiers';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 
 import { restoreBackupWithSnapshot } from '../backup/backup';
 import { type LedgerStore } from '../db/ledger-store';
+import {
+  CURRENCIES,
+  type CurrencyCode,
+  DEFAULT_CURRENCY,
+  formatCurrencyPickerLabel,
+  isSupportedCurrency,
+} from '../ledger/currencies';
 import {
   dateStringToEndOfDay,
   dateStringToLocalDate,
@@ -56,6 +66,7 @@ import { getErrorMessage } from '../features/shared/useLedgerData';
 
 type ProjectSheetContentProps = {
   store: LedgerStore;
+  currency?: CurrencyCode;
   mode: { type: 'create'; draftId: string } | { type: 'edit'; project: ProjectSummary };
   onDirtyChange: (dirty: boolean) => void;
   onClose: () => void;
@@ -63,6 +74,7 @@ type ProjectSheetContentProps = {
 
 export function ProjectSheetContent({
   store,
+  currency = DEFAULT_CURRENCY,
   mode,
   onDirtyChange,
   onClose,
@@ -88,8 +100,11 @@ export function ProjectSheetContent({
   }, [isDirty, onDirtyChange]);
 
   const parsedBudget = useMemo(
-    () => (budgetRaw.trim().length > 0 ? parseMoneyToCents(budgetRaw, { allowZero: false }) : null),
-    [budgetRaw],
+    () =>
+      budgetRaw.trim().length > 0
+        ? parseMoneyToCents(budgetRaw, { allowZero: false, currency })
+        : null,
+    [budgetRaw, currency],
   );
 
   const handleSave = useCallback(async () => {
@@ -99,7 +114,7 @@ export function ProjectSheetContent({
       setError('请填写项目名称');
       return;
     }
-    const parsed = parseMoneyToCents(budgetRaw, { allowZero: false });
+    const parsed = parseMoneyToCents(budgetRaw, { allowZero: false, currency });
     if (!parsed.ok) {
       setError(parsed.error);
       return;
@@ -127,7 +142,7 @@ export function ProjectSheetContent({
     } finally {
       setSubmitting(false);
     }
-  }, [budgetRaw, mode, name, onClose, store, submitting]);
+  }, [budgetRaw, currency, mode, name, onClose, store, submitting]);
 
   const handleCancel = useCallback(() => {
     if (submitting) return;
@@ -200,7 +215,7 @@ export function ProjectSheetContent({
                 <Section title="调整后预览">
                   <LabeledContent label="当前净成本">
                     <Text modifiers={[monospacedDigit()]}>
-                      {formatCents(mode.project.costCents)}
+                      {formatCents(mode.project.costCents, currency)}
                     </Text>
                   </LabeledContent>
                   <LabeledContent label="调整后预算剩余">
@@ -213,8 +228,8 @@ export function ProjectSheetContent({
                         ),
                       ]}>
                       {parsedBudget.cents - mode.project.costCents < 0
-                        ? `超出 ${formatCents(mode.project.costCents - parsedBudget.cents)}`
-                        : formatCents(parsedBudget.cents - mode.project.costCents)}
+                        ? `超出 ${formatCents(mode.project.costCents - parsedBudget.cents, currency)}`
+                        : formatCents(parsedBudget.cents - mode.project.costCents, currency)}
                     </Text>
                   </LabeledContent>
                 </Section>
@@ -270,13 +285,17 @@ export function OpeningBalanceSheetContent({
 
   const [amountRaw, setAmountRaw] = useState(initialAmount);
   const [openedOn, setOpenedOn] = useState(ledger.openedOn);
+  const [currency, setCurrency] = useState<CurrencyCode>(ledger.currency);
   const [earliestEntryDate, setEarliestEntryDate] = useState<string | null>(null);
   const [preview, setPreview] = useState<ImpactPreview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [discardOpen, setDiscardOpen] = useState(false);
 
-  const isDirty = amountRaw !== initialAmount || openedOn !== ledger.openedOn;
+  const isDirty =
+    amountRaw !== initialAmount ||
+    openedOn !== ledger.openedOn ||
+    currency !== ledger.currency;
 
   useEffect(() => {
     onDirtyChange(isDirty);
@@ -297,14 +316,14 @@ export function OpeningBalanceSheetContent({
   }, [store]);
 
   useEffect(() => {
-    const parsed = parseMoneyToCents(amountRaw, { allowZero: true });
+    const parsed = parseMoneyToCents(amountRaw, { allowZero: true, currency });
     if (!parsed.ok) {
       setPreview(null);
       return;
     }
     let active = true;
     store
-      .previewUpdateOpeningLedger({ openingCents: parsed.cents, openedOn })
+      .previewUpdateOpeningLedger({ openingCents: parsed.cents, openedOn, currency })
       .then(next => {
         if (!active) return;
         setPreview(next);
@@ -318,7 +337,7 @@ export function OpeningBalanceSheetContent({
     return () => {
       active = false;
     };
-  }, [amountRaw, openedOn, store]);
+  }, [amountRaw, currency, openedOn, store]);
 
   const maxOpenedDateStr =
     earliestEntryDate && earliestEntryDate < todayStr ? earliestEntryDate : todayStr;
@@ -330,7 +349,7 @@ export function OpeningBalanceSheetContent({
 
   const handleSave = useCallback(async () => {
     if (submitting) return;
-    const parsed = parseMoneyToCents(amountRaw, { allowZero: true });
+    const parsed = parseMoneyToCents(amountRaw, { allowZero: true, currency });
     if (!parsed.ok) {
       setError(parsed.error);
       return;
@@ -338,14 +357,14 @@ export function OpeningBalanceSheetContent({
     setError(null);
     setSubmitting(true);
     try {
-      await store.updateOpeningLedger({ openingCents: parsed.cents, openedOn });
+      await store.updateOpeningLedger({ openingCents: parsed.cents, openedOn, currency });
       onClose();
     } catch (err) {
-      setError(getErrorMessage(err, '更新初始资金失败'));
+      setError(getErrorMessage(err, '更新账本设置失败'));
     } finally {
       setSubmitting(false);
     }
-  }, [amountRaw, onClose, openedOn, store, submitting]);
+  }, [amountRaw, currency, onClose, openedOn, store, submitting]);
 
   return (
     <NavigationStack>
@@ -357,19 +376,36 @@ export function OpeningBalanceSheetContent({
         <ConfirmationDialog.Trigger>
           <Toolbar
             modifiers={[
-              navigationTitle('修改初始资金'),
+              navigationTitle('账本基础设置'),
               navigationBarTitleDisplayMode('inline'),
             ]}>
             <Form>
               <Section
                 footer={
                   <Text>
-                    修改初始资金会直接影响整个账本的资金余额，不会改变各项目的净成本和预算。
+                    修改初始资金会直接影响整个账本的资金余额；切换主币种仅变更默认记账单位与货币符号，不会重算已有历史流水的数值。
                     {earliestEntryDate
                       ? `已有最早流水日期为 ${earliestEntryDate}，开户日不得晚于该日。`
                       : ''}
                   </Text>
                 }>
+                <Picker
+                  label="记账主币种"
+                  selection={currency}
+                  onSelectionChange={val => {
+                    if (isSupportedCurrency(val)) {
+                      setCurrency(val);
+                      setError(null);
+                    }
+                  }}
+                  modifiers={[pickerStyle('menu')]}>
+                  {CURRENCIES.map(item => (
+                    <Text key={item.code} modifiers={[tag(item.code)]}>
+                      {formatCurrencyPickerLabel(item.code)}
+                    </Text>
+                  ))}
+                </Picker>
+
                 <LabeledContent label="初始资金">
                   <TextField
                     text={amountState}
@@ -511,6 +547,9 @@ export function RestorePreviewSheetContent({
                 <LabeledContent label="开户日期">
                   <Text modifiers={[monospacedDigit()]}>{summary.openedOn}</Text>
                 </LabeledContent>
+                <LabeledContent label="记账币种">
+                  <Text>{formatCurrencyPickerLabel(summary.currency)}</Text>
+                </LabeledContent>
                 <LabeledContent label="项目数量">
                   <Text modifiers={[monospacedDigit()]}>
                     {summary.projectCount} 个（进行中 {summary.activeProjectCount} / 已归档{' '}
@@ -527,7 +566,7 @@ export function RestorePreviewSheetContent({
                       monospacedDigit(),
                       foregroundStyle(summary.expectedBalanceCents < 0 ? 'red' : 'primary'),
                     ]}>
-                    {formatCents(summary.expectedBalanceCents)}
+                    {formatCents(summary.expectedBalanceCents, summary.currency)}
                   </Text>
                 </LabeledContent>
               </Section>
@@ -582,7 +621,8 @@ export function RestorePreviewSheetContent({
         </Alert.Actions>
         <Alert.Message>
           <Text>
-            即将用该备份替换当前账本（恢复后预计余额 {formatCents(summary.expectedBalanceCents)}
+            即将用该备份替换当前账本（恢复后预计余额{' '}
+            {formatCents(summary.expectedBalanceCents, summary.currency)}
             ）。替换前会自动保留旧账快照，失败时保留旧账。
           </Text>
         </Alert.Message>

@@ -29,6 +29,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { type LedgerStore } from '../../db/ledger-store';
+import { type CurrencyCode, DEFAULT_CURRENCY } from '../../ledger/currencies';
 import { getTodayDateString } from '../../ledger/dates';
 import {
   formatCashDelta,
@@ -54,6 +55,7 @@ import {
 type EntryDetailScreenProps = {
   store: LedgerStore;
   entryId: string;
+  currency?: CurrencyCode;
   actions: LedgerUiActions;
   onDeleted: () => void;
   initialEntry?: EntryListItem;
@@ -75,6 +77,7 @@ function makeInitialDetail(entry?: EntryListItem): EntryDetail | null {
 export function EntryDetailScreen({
   store,
   entryId,
+  currency = DEFAULT_CURRENCY,
   actions,
   onDeleted,
   initialEntry,
@@ -180,11 +183,11 @@ export function EntryDetailScreen({
 
   const deleteConfirmMessage = deletePreview
     ? [
-        `删除后资金余额将变化 ${formatCashDelta(deletePreview.balanceDeltaCents)}，变为 ${formatCents(deletePreview.projectedBalanceCents)}。`,
+        `删除后资金余额将变化 ${formatCashDelta(deletePreview.balanceDeltaCents, deletePreview.currency)}，变为 ${formatCents(deletePreview.projectedBalanceCents, deletePreview.currency)}。`,
         ...deletePreview.affectedProjects.map(p =>
           p.overBudgetCents > 0
-            ? `项目“${p.projectName}”预计超出预算 ${formatCents(p.overBudgetCents)}。`
-            : `项目“${p.projectName}”预计剩余预算 ${formatCents(p.projectedRemainingCents)}。`,
+            ? `项目“${p.projectName}”预计超出预算 ${formatCents(p.overBudgetCents, deletePreview.currency)}。`
+            : `项目“${p.projectName}”预计剩余预算 ${formatCents(p.projectedRemainingCents, deletePreview.currency)}。`,
         ),
         ...deletePreview.warnings.map(w => `提示：${w.message}`),
         '此操作不可撤销。',
@@ -253,8 +256,23 @@ export function EntryDetailScreen({
                     : 'primary',
                 ),
               ]}>
-              {formatEntryAmount(detail.entry.amountCents, detail.entry.kind)}
+              {formatEntryAmount(detail.entry.amountCents, detail.entry.kind, currency)}
             </Text>
+
+            {detail.entry.originalCurrency &&
+            detail.entry.originalAmountCents !== null &&
+            detail.entry.exchangeRate ? (
+              <Text
+                modifiers={[
+                  font({ textStyle: 'subheadline' }),
+                  monospacedDigit(),
+                  textSelection(true),
+                  foregroundStyle({ type: 'hierarchical', style: 'secondary' }),
+                ]}>
+                原币 {formatCents(detail.entry.originalAmountCents, detail.entry.originalCurrency)}{' '}
+                · 汇率 {detail.entry.exchangeRate}
+              </Text>
+            ) : null}
 
             <Text
               modifiers={[
@@ -269,17 +287,40 @@ export function EntryDetailScreen({
         <Section
           title="账务明细"
           footer={<Text>长按金额或名称可直接复制。</Text>}>
+          {detail.entry.originalCurrency &&
+          detail.entry.originalAmountCents !== null &&
+          detail.entry.exchangeRate ? (
+            <>
+              <LabeledContent label="原币金额">
+                <Text modifiers={[monospacedDigit(), textSelection(true)]}>
+                  {formatCents(detail.entry.originalAmountCents, detail.entry.originalCurrency)}{' '}
+                  {detail.entry.originalCurrency}
+                </Text>
+              </LabeledContent>
+              <LabeledContent label="记账汇率">
+                <Text
+                  modifiers={[
+                    monospacedDigit(),
+                    textSelection(true),
+                    foregroundStyle({ type: 'hierarchical', style: 'secondary' }),
+                  ]}>
+                  1 {detail.entry.originalCurrency} = {detail.entry.exchangeRate} {currency}
+                </Text>
+              </LabeledContent>
+            </>
+          ) : null}
+
           {detail.entry.kind === 'expense' ? (
             <>
               <LabeledContent label="实付总额">
                 <Text modifiers={[monospacedDigit(), textSelection(true)]}>
-                  {formatCents(detail.entry.amountCents)}
+                  {formatCents(detail.entry.amountCents, currency)}
                 </Text>
               </LabeledContent>
               {detail.entry.refundedCents > 0 ? (
                 <LabeledContent label="已到账退款">
                   <Text modifiers={[monospacedDigit(), foregroundStyle('green'), textSelection(true)]}>
-                    +{formatCents(detail.entry.refundedCents)}
+                    +{formatCents(detail.entry.refundedCents, currency)}
                   </Text>
                 </LabeledContent>
               ) : null}
@@ -290,7 +331,7 @@ export function EntryDetailScreen({
                     monospacedDigit(),
                     textSelection(true),
                   ]}>
-                  {formatCents(detail.entry.netCostCents)}
+                  {formatCents(detail.entry.netCostCents, currency)}
                 </Text>
               </LabeledContent>
               <LabeledContent label="数量">
@@ -303,7 +344,7 @@ export function EntryDetailScreen({
                         monospacedDigit(),
                         foregroundStyle({ type: 'hierarchical', style: 'secondary' }),
                       ]}>
-                      {formatUnitPrice(detail.entry.amountCents, detail.entry.quantity) ?? ''}
+                      {formatUnitPrice(detail.entry.amountCents, detail.entry.quantity, currency) ?? ''}
                     </Text>
                   ) : null}
                 </VStack>
@@ -358,7 +399,12 @@ export function EntryDetailScreen({
         {detail.entry.kind === 'refund' && detail.originalEntry ? (
           <Section title="关联原支出">
             <NavigationLink value={entryRoute(detail.originalEntry.id)}>
-              <EntryRow entry={detail.originalEntry} mode="purchase" todayStr={todayStr} />
+              <EntryRow
+                entry={detail.originalEntry}
+                currency={currency}
+                mode="purchase"
+                todayStr={todayStr}
+              />
             </NavigationLink>
           </Section>
         ) : null}
@@ -373,7 +419,7 @@ export function EntryDetailScreen({
             footer={
               <Text>
                 {detail.refundableRemainingCents > 0
-                  ? `当前剩余可退额度 ${formatCents(detail.refundableRemainingCents)}。支持部分退款和多次退款。`
+                  ? `当前剩余可退额度 ${formatCents(detail.refundableRemainingCents, currency)}。支持部分退款和多次退款。`
                   : '该笔购买已全额退款，购买历史已完整保留。'}
               </Text>
             }>
@@ -401,7 +447,12 @@ export function EntryDetailScreen({
             ) : (
               detail.refunds.map(refItem => (
                 <NavigationLink key={refItem.id} value={entryRoute(refItem.id)}>
-                  <EntryRow entry={refItem} todayStr={todayStr} hideProjectName />
+                  <EntryRow
+                    entry={refItem}
+                    currency={currency}
+                    todayStr={todayStr}
+                    hideProjectName
+                  />
                 </NavigationLink>
               ))
             )}

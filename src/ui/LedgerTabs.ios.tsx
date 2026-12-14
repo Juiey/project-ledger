@@ -12,7 +12,7 @@ import {
   presentationDragIndicator,
   tabViewStyle,
 } from '@expo/ui/swift-ui/modifiers';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 
 import { type LedgerStore } from '../db/ledger-store';
 import { generateDraftId } from '../db/runtime';
@@ -30,7 +30,9 @@ import {
   parseRoute,
   projectRoute,
   SETTINGS_ROUTE,
+  useStoreRevision,
 } from '../features/shared/useLedgerData';
+import { type CurrencyCode, DEFAULT_CURRENCY } from '../ledger/currencies';
 import { type EntryListItem, type ProjectSummary } from '../ledger/types';
 import { EntrySheetContent } from './EntrySheet.ios';
 import {
@@ -89,6 +91,9 @@ function mergeEntryCache(
       existing.effectiveProjectId !== item.effectiveProjectId ||
       existing.effectiveProjectName !== item.effectiveProjectName ||
       existing.occurredOn !== item.occurredOn ||
+      existing.originalCurrency !== item.originalCurrency ||
+      existing.originalAmountCents !== item.originalAmountCents ||
+      existing.exchangeRate !== item.exchangeRate ||
       existing.updatedAt !== item.updatedAt
     ) {
       changed = true;
@@ -112,6 +117,24 @@ function mergeRoutes(prev: string[], incoming: string[]): string[] {
 }
 
 export function LedgerTabs({ store, initialProjectId }: LedgerTabsProps) {
+  const revision = useStoreRevision(store);
+  const [ledgerCurrency, setLedgerCurrency] = useState<CurrencyCode>(DEFAULT_CURRENCY);
+
+  useEffect(() => {
+    let active = true;
+    store
+      .getLedgerConfig()
+      .then(cfg => {
+        if (active && cfg) {
+          setLedgerCurrency(cfg.currency);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [revision, store]);
+
   const [activeTab, setActiveTab] = useState<LedgerTabId>(
     initialProjectId ? 'projects' : 'overview',
   );
@@ -307,6 +330,7 @@ export function LedgerTabs({ store, initialProjectId }: LedgerTabsProps) {
               <ProjectDetailScreen
                 store={store}
                 projectId={parsed.id}
+                currency={ledgerCurrency}
                 actions={actions}
                 initialProject={projectCache[parsed.id]}
                 isActive={isActive}
@@ -321,6 +345,7 @@ export function LedgerTabs({ store, initialProjectId }: LedgerTabsProps) {
               <EntryDetailScreen
                 store={store}
                 entryId={parsed.id}
+                currency={ledgerCurrency}
                 actions={actions}
                 initialEntry={entryCache[parsed.id]}
                 isActive={isActive}
@@ -346,6 +371,7 @@ export function LedgerTabs({ store, initialProjectId }: LedgerTabsProps) {
     [
       actions,
       entryCache,
+      ledgerCurrency,
       preloadEntriesTab,
       preloadOverviewEntries,
       preloadProjectsEntries,
@@ -384,6 +410,7 @@ export function LedgerTabs({ store, initialProjectId }: LedgerTabsProps) {
         <NavigationStack path={projectsPath} onPathChange={setProjectsPath}>
           <ProjectsScreen
             store={store}
+            currency={ledgerCurrency}
             actions={actions}
             onPreloadProjects={preloadProjectsTab}
           />
@@ -395,6 +422,7 @@ export function LedgerTabs({ store, initialProjectId }: LedgerTabsProps) {
         <NavigationStack path={entriesPath} onPathChange={setEntriesPath}>
           <EntriesScreen
             store={store}
+            currency={ledgerCurrency}
             actions={actions}
             onPreloadEntries={preloadEntriesTab}
             onPreloadProjects={preloadEntriesProjects}
@@ -415,7 +443,7 @@ export function LedgerTabs({ store, initialProjectId }: LedgerTabsProps) {
         : activeSheet.type === 'editProject'
           ? `editProject:${activeSheet.project.id}:${activeSheet.project.updatedAt}`
           : activeSheet.type === 'editOpening'
-            ? `editOpening:${activeSheet.ledger.openingCents}:${activeSheet.ledger.openedOn}`
+            ? `editOpening:${activeSheet.ledger.openingCents}:${activeSheet.ledger.openedOn}:${activeSheet.ledger.currency}`
             : `restore:${activeSheet.fileName}:${activeSheet.summary.exportedAt}`
     : 'none';
 
@@ -440,6 +468,7 @@ export function LedgerTabs({ store, initialProjectId }: LedgerTabsProps) {
           <EntrySheetContent
             key={sheetKey}
             store={store}
+            baseCurrency={ledgerCurrency}
             config={activeSheet}
             onDirtyChange={setSheetDirty}
             onClose={closeSheet}
@@ -448,6 +477,7 @@ export function LedgerTabs({ store, initialProjectId }: LedgerTabsProps) {
           <ProjectSheetContent
             key={sheetKey}
             store={store}
+            currency={ledgerCurrency}
             mode={{ type: 'create', draftId: activeSheet.draftId }}
             onDirtyChange={setSheetDirty}
             onClose={closeSheet}
@@ -456,6 +486,7 @@ export function LedgerTabs({ store, initialProjectId }: LedgerTabsProps) {
           <ProjectSheetContent
             key={sheetKey}
             store={store}
+            currency={ledgerCurrency}
             mode={{ type: 'edit', project: activeSheet.project }}
             onDirtyChange={setSheetDirty}
             onClose={closeSheet}

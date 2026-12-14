@@ -1,14 +1,17 @@
+import { SUPPORTED_CURRENCY_CODES } from '../ledger/currencies';
 import { LedgerError } from '../ledger/types';
 import { type SqlConnection } from './sqlite';
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
-const MIGRATION_V1_SQL = `
+const CURRENCY_SQL_LIST = SUPPORTED_CURRENCY_CODES.map(code => `'${code}'`).join(',');
+
+const MIGRATION_FRESH_V2_SQL = `
 CREATE TABLE IF NOT EXISTS ledger (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   opening_cents INTEGER NOT NULL CHECK (opening_cents BETWEEN 0 AND 99999999999),
   opened_on TEXT NOT NULL,
-  currency TEXT NOT NULL DEFAULT 'CNY' CHECK (currency = 'CNY')
+  currency TEXT NOT NULL DEFAULT 'CNY' CHECK (currency IN (${CURRENCY_SQL_LIST}))
 ) STRICT;
 
 CREATE TABLE IF NOT EXISTS projects (
@@ -33,9 +36,16 @@ CREATE TABLE IF NOT EXISTS entries (
   occurred_on TEXT NOT NULL,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
+  original_currency TEXT CHECK (original_currency IS NULL OR original_currency IN (${CURRENCY_SQL_LIST})),
+  original_amount_cents INTEGER CHECK (original_amount_cents IS NULL OR original_amount_cents BETWEEN 1 AND 99999999999),
+  exchange_rate TEXT,
   CHECK (kind = 'expense' OR (project_id IS NULL AND quantity = 1)),
   CHECK ((kind = 'refund') = (refund_of IS NOT NULL)),
-  CHECK (refund_of IS NULL OR refund_of <> id)
+  CHECK (refund_of IS NULL OR refund_of <> id),
+  CHECK (
+    (original_currency IS NULL AND original_amount_cents IS NULL AND exchange_rate IS NULL)
+    OR (original_currency IS NOT NULL AND original_amount_cents IS NOT NULL AND exchange_rate IS NOT NULL)
+  )
 ) STRICT;
 
 CREATE INDEX IF NOT EXISTS entries_timeline
@@ -58,6 +68,25 @@ FROM entries AS e
 LEFT JOIN entries AS original ON original.id = e.refund_of;
 `;
 
+const MIGRATION_V1_TO_V2_SQL = `
+CREATE TABLE ledger_v2 (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  opening_cents INTEGER NOT NULL CHECK (opening_cents BETWEEN 0 AND 99999999999),
+  opened_on TEXT NOT NULL,
+  currency TEXT NOT NULL DEFAULT 'CNY' CHECK (currency IN (${CURRENCY_SQL_LIST}))
+) STRICT;
+
+INSERT INTO ledger_v2 (id, opening_cents, opened_on, currency)
+SELECT id, opening_cents, opened_on, currency FROM ledger;
+
+DROP TABLE ledger;
+ALTER TABLE ledger_v2 RENAME TO ledger;
+
+ALTER TABLE entries ADD COLUMN original_currency TEXT;
+ALTER TABLE entries ADD COLUMN original_amount_cents INTEGER;
+ALTER TABLE entries ADD COLUMN exchange_rate TEXT;
+`;
+
 export async function migrateDatabase(conn: SqlConnection): Promise<number> {
   await conn.execAsync('PRAGMA foreign_keys = ON;');
   await conn.execAsync('PRAGMA journal_mode = WAL;');
@@ -78,10 +107,19 @@ export async function migrateDatabase(conn: SqlConnection): Promise<number> {
     );
   }
 
-  if (currentVersion < 1) {
+  if (currentVersion === 0) {
     await conn.withTransactionAsync(async () => {
-      await conn.execAsync(MIGRATION_V1_SQL);
-      await conn.execAsync('PRAGMA user_version = 1;');
+      await conn.execAsync(MIGRATION_FRESH_V2_SQL);
+      await conn.execAsync(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+    });
+  } else if (currentVersion === 1) {
+    await conn.withTransactionAsync(async () => {
+      await conn.execAsync(MIGRATION_V1_TO_V2_SQL);
+      const fkIssues = await conn.getAllAsync<Record<string, unknown>>('PRAGMA foreign_key_check;');
+      if (fkIssues.length > 0) {
+        throw new LedgerError('CONSISTENCY_ERROR', '数据库升级 v2 外键校验失败，已保留原数据');
+      }
+      await conn.execAsync(`PRAGMA user_version = ${SCHEMA_VERSION};`);
     });
   }
 

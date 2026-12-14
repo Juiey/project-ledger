@@ -516,3 +516,118 @@ test('autoExtendOpenedOn lets users back-date new or edited expenses/incomes sea
     await store.close();
   }
 });
+
+test('multi-currency base currency and foreign-currency entries persist, convert, edit, and refund cleanly', async () => {
+  const { store } = await createTestStore();
+  try {
+    const config = await store.initializeLedger({ openingCents: 1_000_000, openedOn: '2026-12-01' });
+    assert.equal(config.currency, 'CNY');
+
+    const proj = await store.createProject({ id: 'p-intl', name: '海外采购', budgetCents: 200_000 });
+
+    // Record a USD expense: $50.00 * 7.25 = ¥362.50
+    const saved = await store.saveExpense({
+      id: 'exp-usd',
+      title: '云服务订阅',
+      amountCents: 36_250,
+      projectId: proj.id,
+      occurredOn: '2026-12-05',
+      originalCurrency: 'USD',
+      originalAmountCents: 5_000,
+      exchangeRate: '7.2500',
+    });
+    assert.equal(saved.amountCents, 36_250);
+    assert.equal(saved.originalCurrency, 'USD');
+    assert.equal(saved.originalAmountCents, 5_000);
+    assert.equal(saved.exchangeRate, '7.25');
+
+    // Duplicate identical submit is idempotent; conflicting exchange rate throws CONFLICT
+    const dup = await store.saveExpense({
+      id: 'exp-usd',
+      title: '云服务订阅',
+      amountCents: 36_250,
+      projectId: proj.id,
+      occurredOn: '2026-12-05',
+      originalCurrency: 'USD',
+      originalAmountCents: 5_000,
+      exchangeRate: '7.25',
+    });
+    assert.equal(dup.id, saved.id);
+    await assert.rejects(
+      () =>
+        store.saveExpense({
+          id: 'exp-usd',
+          title: '云服务订阅',
+          amountCents: 36_250,
+          projectId: proj.id,
+          occurredOn: '2026-12-05',
+          originalCurrency: 'USD',
+          originalAmountCents: 5_000,
+          exchangeRate: '7.3',
+        }),
+      err => err.code === 'CONFLICT',
+    );
+
+    // Updating title without foreign fields preserves existing foreign metadata when amount is unchanged
+    const renamed = await store.updateEntry({
+      id: 'exp-usd',
+      title: '云服务器年费',
+      amountCents: 36_250,
+      projectId: proj.id,
+      occurredOn: '2026-12-05',
+    });
+    assert.equal(renamed.originalCurrency, 'USD');
+    assert.equal(renamed.originalAmountCents, 5_000);
+    assert.equal(renamed.exchangeRate, '7.25');
+
+    // Record a USD refund: $10.00 * 7.20 = ¥72.00
+    const refund = await store.saveRefund({
+      id: 'ref-usd',
+      refundOf: 'exp-usd',
+      title: '云服务退款',
+      amountCents: 7_200,
+      occurredOn: '2026-12-08',
+      originalCurrency: 'USD',
+      originalAmountCents: 1_000,
+      exchangeRate: '7.20',
+    });
+    assert.equal(refund.originalCurrency, 'USD');
+    assert.equal(refund.originalAmountCents, 1_000);
+    assert.equal(refund.exchangeRate, '7.2');
+
+    // Project net cost = 362.50 - 72.00 = 290.50; balance = 10000 - 290.50 = 9709.50
+    const updatedProj = await store.getProject(proj.id);
+    assert.equal(updatedProj.costCents, 29_050);
+    const overview = await store.getOverview();
+    assert.equal(overview.balanceCents, 970_950);
+
+    // Clearing foreign currency back to base currency clears all 3 columns
+    const cleared = await store.updateEntry({
+      id: 'ref-usd',
+      title: '云服务人民币退款',
+      amountCents: 7_200,
+      occurredOn: '2026-12-08',
+      originalCurrency: null,
+      originalAmountCents: null,
+      exchangeRate: null,
+    });
+    assert.equal(cleared.originalCurrency, null);
+    assert.equal(cleared.originalAmountCents, null);
+    assert.equal(cleared.exchangeRate, null);
+
+    // Switching ledger base currency updates config & preview currency
+    const openPreview = await store.previewUpdateOpeningLedger({
+      openingCents: 1_000_000,
+      currency: 'HKD',
+    });
+    assert.equal(openPreview.currency, 'HKD');
+    const updatedLedger = await store.updateOpeningLedger({
+      openingCents: 1_000_000,
+      currency: 'HKD',
+    });
+    assert.equal(updatedLedger.currency, 'HKD');
+    assert.equal((await store.getOverview()).ledger.currency, 'HKD');
+  } finally {
+    await store.close();
+  }
+});

@@ -1,3 +1,4 @@
+import { type CurrencyCode, DEFAULT_CURRENCY, isSupportedCurrency } from '../ledger/currencies';
 import {
   assertSafeCentsSum,
   computeProgressValue,
@@ -23,7 +24,7 @@ type LedgerRow = {
   id: 1;
   opening_cents: number;
   opened_on: string;
-  currency: 'CNY';
+  currency: string;
 };
 
 type ProjectSummaryRow = {
@@ -52,6 +53,9 @@ type EntryListRow = {
   occurred_on: string;
   created_at: number;
   updated_at: number;
+  original_currency: string | null;
+  original_amount_cents: number | null;
+  exchange_rate: string | null;
   effective_project_id: string | null;
   effective_project_name: string | null;
   effective_project_archived_at: number | null;
@@ -60,13 +64,14 @@ type EntryListRow = {
   refunded_cents: number;
   refund_count: number;
   original_title: string | null;
-  original_amount_cents: number | null;
+  parent_amount_cents: number | null;
   original_occurred_on: string | null;
 };
 
 type CashSummaryRow = {
   opening_cents: number;
   opened_on: string;
+  currency: string;
   total_income_cents: number;
   total_expense_cents: number;
   total_refund_cents: number;
@@ -74,6 +79,10 @@ type CashSummaryRow = {
   non_project_net_expense_cents: number;
   entry_count: number;
 };
+
+function toCurrencyCode(raw: string | null | undefined): CurrencyCode {
+  return isSupportedCurrency(raw) ? raw : DEFAULT_CURRENCY;
+}
 
 export function escapeLikePattern(term: string): string {
   return term.replace(/[\\%_]/g, ch => `\\${ch}`);
@@ -117,6 +126,9 @@ function mapEntryListRow(row: EntryListRow): EntryListItem {
     occurredOn: row.occurred_on,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    originalCurrency: isSupportedCurrency(row.original_currency) ? row.original_currency : null,
+    originalAmountCents: row.original_amount_cents ?? null,
+    exchangeRate: row.exchange_rate ?? null,
     effectiveProjectId: row.effective_project_id,
     effectiveProjectName: row.effective_project_name,
     effectiveProjectArchived: row.effective_project_archived_at !== null,
@@ -127,7 +139,7 @@ function mapEntryListRow(row: EntryListRow): EntryListItem {
     refundCount: row.kind === 'expense' ? row.refund_count : 0,
     isFullyRefunded: row.kind === 'expense' && refundedCents >= row.amount_cents,
     originalTitle: row.original_title,
-    originalAmountCents: row.original_amount_cents,
+    originalAmountCentsOfParent: row.parent_amount_cents,
     originalOccurredOn: row.original_occurred_on,
   };
 }
@@ -146,6 +158,9 @@ SELECT
   e.occurred_on,
   e.created_at,
   e.updated_at,
+  e.original_currency,
+  e.original_amount_cents,
+  e.exchange_rate,
   ef.effective_project_id,
   p.name AS effective_project_name,
   p.archived_at AS effective_project_archived_at,
@@ -154,7 +169,7 @@ SELECT
   COALESCE(ref_agg.refunded_cents, 0) AS refunded_cents,
   COALESCE(ref_agg.refund_count, 0) AS refund_count,
   orig.title AS original_title,
-  orig.amount_cents AS original_amount_cents,
+  orig.amount_cents AS parent_amount_cents,
   orig.occurred_on AS original_occurred_on
 FROM entries AS e
 JOIN entry_effects AS ef ON ef.id = e.id
@@ -177,7 +192,7 @@ export async function getLedgerConfig(conn: SqlConnection): Promise<LedgerConfig
     id: 1,
     openingCents: row.opening_cents,
     openedOn: row.opened_on,
-    currency: row.currency,
+    currency: toCurrencyCode(row.currency),
   };
 }
 
@@ -196,6 +211,7 @@ export async function getCashSummary(conn: SqlConnection): Promise<{
     SELECT
       l.opening_cents,
       l.opened_on,
+      l.currency,
       COALESCE((SELECT SUM(amount_cents) FROM entries WHERE kind = 'income'), 0) AS total_income_cents,
       COALESCE((SELECT SUM(amount_cents) FROM entries WHERE kind = 'expense'), 0) AS total_expense_cents,
       COALESCE((SELECT SUM(amount_cents) FROM entries WHERE kind = 'refund'), 0) AS total_refund_cents,
@@ -232,7 +248,7 @@ export async function getCashSummary(conn: SqlConnection): Promise<{
       id: 1,
       openingCents: row.opening_cents,
       openedOn: row.opened_on,
-      currency: 'CNY',
+      currency: toCurrencyCode(row.currency),
     },
     balanceCents,
     totalIncomeCents: row.total_income_cents,
@@ -585,8 +601,11 @@ export async function exportRawLedgerData(conn: SqlConnection): Promise<{
     occurred_on: string;
     created_at: number;
     updated_at: number;
+    original_currency: string | null;
+    original_amount_cents: number | null;
+    exchange_rate: string | null;
   }>(
-    'SELECT id, kind, title, amount_cents, project_id, refund_of, quantity, merchant, note, occurred_on, created_at, updated_at FROM entries ORDER BY occurred_on ASC, created_at ASC, id ASC;',
+    'SELECT id, kind, title, amount_cents, project_id, refund_of, quantity, merchant, note, occurred_on, created_at, updated_at, original_currency, original_amount_cents, exchange_rate FROM entries ORDER BY occurred_on ASC, created_at ASC, id ASC;',
   );
 
   return {
@@ -612,6 +631,9 @@ export async function exportRawLedgerData(conn: SqlConnection): Promise<{
       occurredOn: r.occurred_on,
       createdAt: r.created_at,
       updatedAt: r.updated_at,
+      originalCurrency: isSupportedCurrency(r.original_currency) ? r.original_currency : null,
+      originalAmountCents: r.original_amount_cents ?? null,
+      exchangeRate: r.exchange_rate ?? null,
     })),
   };
 }

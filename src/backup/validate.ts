@@ -1,8 +1,12 @@
 import { addDaysToDateString, compareDateStrings, getTodayDateString, isValidDateString } from '../ledger/dates';
+import { type CurrencyCode, DEFAULT_CURRENCY, isSupportedCurrency } from '../ledger/currencies';
 import { assertSafeCentsSum, assertValidCents, formatCents } from '../ledger/money';
-import { assertLedgerAccountingIdentity } from '../ledger/rules';
 import {
-  type BackupDocumentV1,
+  assertLedgerAccountingIdentity,
+  normalizeForeignCurrencyFields,
+} from '../ledger/rules';
+import {
+  type BackupDocumentV2,
   type EntryKind,
   type EntryRecord,
   type LedgerConfig,
@@ -12,7 +16,7 @@ import {
 } from '../ledger/types';
 
 export const BACKUP_FORMAT = 'project-ledger-backup' as const;
-export const BACKUP_VERSION = 1 as const;
+export const BACKUP_VERSION = 2 as const;
 export const MAX_BACKUP_BYTES = 10 * 1024 * 1024; // 10 MB
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -74,7 +78,6 @@ export function parseBackupJson(
     throw new LedgerError('INVALID_BACKUP', '备份文件内容为空');
   }
 
-  // Approximate UTF-8 byte cap safely across both JS runtimes (Node & Hermes)
   if (rawText.length * 3 > MAX_BACKUP_BYTES * 3 || rawText.length > MAX_BACKUP_BYTES) {
     throw new LedgerError('INVALID_BACKUP', '备份文件体积超过 10 MB 上限，无法导入');
   }
@@ -89,6 +92,10 @@ export function parseBackupJson(
   return validateBackupDocument(parsed, options);
 }
 
+/**
+ * Validates both v1 (legacy CNY-only) and v2 (multi-currency) backup documents,
+ * returning a normalized v2 document and verified summary totals.
+ */
 export function validateBackupDocument(
   raw: unknown,
   options: { todayStr?: string } = {},
@@ -101,16 +108,20 @@ export function validateBackupDocument(
     throw new LedgerError('INVALID_BACKUP', '不是“项目账本”生成的备份文件');
   }
 
-  if (raw.version !== BACKUP_VERSION) {
+  if (raw.version !== 1 && raw.version !== BACKUP_VERSION) {
     throw new LedgerError(
       'INVALID_BACKUP',
-      `不支持的备份版本（v${String(raw.version)}），当前仅支持 v${BACKUP_VERSION}`,
+      `不支持的备份版本（v${String(raw.version)}），当前支持 v1 与 v${BACKUP_VERSION}`,
     );
   }
 
-  if (raw.currency !== 'CNY') {
-    throw new LedgerError('INVALID_BACKUP', `不支持的币种（${String(raw.currency)}），首版仅支持人民币 CNY`);
+  if (!isSupportedCurrency(raw.currency)) {
+    throw new LedgerError('INVALID_BACKUP', `不支持的币种（${String(raw.currency)}）`);
   }
+  if (raw.version === 1 && raw.currency !== DEFAULT_CURRENCY) {
+    throw new LedgerError('INVALID_BACKUP', `v1 备份文件仅支持人民币 CNY（检测到 ${String(raw.currency)}）`);
+  }
+  const baseCurrency: CurrencyCode = raw.currency;
 
   const exportedAt = requireNonEmptyString(raw.exportedAt, '导出时间', 64);
   if (Number.isNaN(Date.parse(exportedAt))) {
@@ -123,7 +134,11 @@ export function validateBackupDocument(
 
   const openingCents = requireSafeInt(raw.ledger.openingCents, '初始资金');
   try {
-    assertValidCents(openingCents, { allowZero: true, label: '初始资金' });
+    assertValidCents(openingCents, {
+      allowZero: true,
+      label: '初始资金',
+      currency: baseCurrency,
+    });
   } catch (err) {
     throw new LedgerError(
       'INVALID_BACKUP',
@@ -137,21 +152,20 @@ export function validateBackupDocument(
   }
 
   const todayStr = options.todayStr ?? getTodayDateString();
-  // Allow +1 day tolerance for cross-timezone device transfers while rejecting bogus future dates
   const maxAllowedDate = addDaysToDateString(todayStr, 1);
   if (compareDateStrings(openedOn, maxAllowedDate) > 0) {
     throw new LedgerError('INVALID_BACKUP', `备份文件开户日期超出合理范围（${openedOn}）`);
   }
 
-  if (raw.ledger.currency !== 'CNY') {
-    throw new LedgerError('INVALID_BACKUP', '账本币种必须为 CNY');
+  if (raw.ledger.currency !== baseCurrency) {
+    throw new LedgerError('INVALID_BACKUP', '备份文件中的账本币种与顶层币种不一致');
   }
 
   const ledger: LedgerConfig = {
     id: 1,
     openingCents,
     openedOn,
-    currency: 'CNY',
+    currency: baseCurrency,
   };
 
   if (!Array.isArray(raw.projects)) {
@@ -178,7 +192,11 @@ export function validateBackupDocument(
     const name = requireNonEmptyString(item.name, `第 ${i + 1} 个项目名称`, 80);
     const budgetCents = requireSafeInt(item.budgetCents, `项目“${name}”预算`);
     try {
-      assertValidCents(budgetCents, { allowZero: false, label: `项目“${name}”预算` });
+      assertValidCents(budgetCents, {
+        allowZero: false,
+        label: `项目“${name}”预算`,
+        currency: baseCurrency,
+      });
     } catch (err) {
       throw new LedgerError(
         'INVALID_BACKUP',
@@ -230,7 +248,11 @@ export function validateBackupDocument(
     const title = requireNonEmptyString(item.title, `第 ${i + 1} 条流水名称`, 80);
     const amountCents = requireSafeInt(item.amountCents, `流水“${title}”金额`);
     try {
-      assertValidCents(amountCents, { allowZero: false, label: `流水“${title}”金额` });
+      assertValidCents(amountCents, {
+        allowZero: false,
+        label: `流水“${title}”金额`,
+        currency: baseCurrency,
+      });
     } catch (err) {
       throw new LedgerError(
         'INVALID_BACKUP',
@@ -276,6 +298,42 @@ export function validateBackupDocument(
       throw new LedgerError('INVALID_BACKUP', `流水“${title}”时间戳无效`);
     }
 
+    let foreignFields: {
+      originalCurrency: CurrencyCode | null;
+      originalAmountCents: number | null;
+      exchangeRate: string | null;
+    } = {
+      originalCurrency: null,
+      originalAmountCents: null,
+      exchangeRate: null,
+    };
+
+    if (
+      item.originalCurrency !== null &&
+      item.originalCurrency !== undefined
+    ) {
+      if (!isSupportedCurrency(item.originalCurrency)) {
+        throw new LedgerError(
+          'INVALID_BACKUP',
+          `流水“${title}”原币种无效（${String(item.originalCurrency)}）`,
+        );
+      }
+      const origCents = requireSafeInt(item.originalAmountCents, `流水“${title}”原币金额`);
+      const rateStr = requireNonEmptyString(item.exchangeRate, `流水“${title}”汇率`, 32);
+      try {
+        foreignFields = normalizeForeignCurrencyFields(baseCurrency, {
+          originalCurrency: item.originalCurrency,
+          originalAmountCents: origCents,
+          exchangeRate: rateStr,
+        });
+      } catch (err) {
+        throw new LedgerError(
+          'INVALID_BACKUP',
+          err instanceof Error ? `备份文件损坏：${err.message}` : `流水“${title}”外币信息无效`,
+        );
+      }
+    }
+
     if (kind === 'expense') {
       if (refundOf !== null) {
         throw new LedgerError('INVALID_BACKUP', `支出“${title}”不能包含关联原单字段`);
@@ -288,7 +346,6 @@ export function validateBackupDocument(
         throw new LedgerError('INVALID_BACKUP', `收入“${title}”字段不符合规则`);
       }
     } else {
-      // refund
       if (projectId !== null || quantity !== 1) {
         throw new LedgerError('INVALID_BACKUP', `退款“${title}”字段不符合规则`);
       }
@@ -310,12 +367,12 @@ export function validateBackupDocument(
       occurredOn,
       createdAt,
       updatedAt,
+      ...foreignFields,
     };
     entryMap.set(id, record);
     entries.push(record);
   }
 
-  // Cross-row validation for refunds and accounting totals
   const refundSumsByOrigin = new Map<string, number>();
   let totalIncomeCents = 0;
   let totalExpenseCents = 0;
@@ -353,7 +410,7 @@ export function validateBackupDocument(
       if (nextSum > origin.amountCents) {
         throw new LedgerError(
           'INVALID_BACKUP',
-          `原支出“${origin.title}”的累计退款（${formatCents(nextSum)}）超过实付金额（${formatCents(origin.amountCents)}）`,
+          `原支出“${origin.title}”的累计退款（${formatCents(nextSum, baseCurrency)}）超过实付金额（${formatCents(origin.amountCents, baseCurrency)}）`,
         );
       }
       refundSumsByOrigin.set(origin.id, nextSum);
@@ -385,11 +442,11 @@ export function validateBackupDocument(
     balanceCents: expectedBalanceCents,
   });
 
-  const document: BackupDocumentV1 = {
+  const document: BackupDocumentV2 = {
     format: BACKUP_FORMAT,
     version: BACKUP_VERSION,
     exportedAt,
-    currency: 'CNY',
+    currency: baseCurrency,
     ledger,
     projects,
     entries,
@@ -397,6 +454,7 @@ export function validateBackupDocument(
 
   return {
     document,
+    currency: baseCurrency,
     exportedAt,
     openedOn,
     openingCents,

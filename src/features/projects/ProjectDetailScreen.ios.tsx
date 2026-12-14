@@ -41,6 +41,7 @@ import {
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { type LedgerStore } from '../../db/ledger-store';
+import { type CurrencyCode, DEFAULT_CURRENCY } from '../../ledger/currencies';
 import { getTodayDateString } from '../../ledger/dates';
 import { formatCents } from '../../ledger/money';
 import { type EntryListItem, type ProjectSummary } from '../../ledger/types';
@@ -55,6 +56,7 @@ import {
 type ProjectDetailScreenProps = {
   store: LedgerStore;
   projectId: string;
+  currency?: CurrencyCode;
   actions: LedgerUiActions;
   initialProject?: ProjectSummary;
   isActive?: boolean;
@@ -64,6 +66,7 @@ type ProjectDetailScreenProps = {
 export function ProjectDetailScreen({
   store,
   projectId,
+  currency = DEFAULT_CURRENCY,
   actions,
   initialProject,
   isActive = true,
@@ -210,8 +213,8 @@ export function ProjectDetailScreen({
                 foregroundStyle(isOverBudget ? 'red' : 'primary'),
               ]}>
               {isOverBudget
-                ? formatCents(project.overBudgetCents)
-                : formatCents(project.remainingCents)}
+                ? formatCents(project.overBudgetCents, currency)
+                : formatCents(project.remainingCents, currency)}
             </Text>
 
             <ProgressView
@@ -222,12 +225,12 @@ export function ProjectDetailScreen({
 
           <LabeledContent label="项目预算">
             <Text modifiers={[monospacedDigit(), textSelection(true)]}>
-              {formatCents(project.budgetCents)}
+              {formatCents(project.budgetCents, currency)}
             </Text>
           </LabeledContent>
           <LabeledContent label="项目净成本">
             <Text modifiers={[monospacedDigit(), textSelection(true)]}>
-              {formatCents(project.costCents)}
+              {formatCents(project.costCents, currency)}
             </Text>
           </LabeledContent>
           <LabeledContent label="已用比例">
@@ -323,6 +326,7 @@ export function ProjectDetailScreen({
               <NavigationLink key={item.id} value={entryRoute(item.id)}>
                 <EntryRow
                   entry={item}
+                  currency={currency}
                   mode={viewMode === 'purchases' ? 'purchase' : 'timeline'}
                   todayStr={todayStr}
                   hideProjectName

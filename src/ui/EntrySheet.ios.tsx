@@ -38,6 +38,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { type LedgerStore } from '../db/ledger-store';
 import {
+  CURRENCIES,
+  type CurrencyCode,
+  DEFAULT_CURRENCY,
+  formatCurrencyPickerLabel,
+  getCurrencyMeta,
+  getSuggestedExchangeRate,
+  isSupportedCurrency,
+} from '../ledger/currencies';
+import {
   dateStringToEndOfDay,
   dateStringToLocalDate,
   dateStringToStartOfDay,
@@ -46,12 +55,15 @@ import {
 } from '../ledger/dates';
 import {
   centsToEditableString,
+  convertCentsWithRate,
   formatCents,
   formatUnitPrice,
+  parseExchangeRate,
   parseMoneyToCents,
 } from '../ledger/money';
 import {
   type EntryKind,
+  type ForeignCurrencyFields,
   type ImpactPreview,
   type LedgerConfig,
   type ProjectSummary,
@@ -69,6 +81,7 @@ export type EntrySheetConfig = Extract<
 
 type EntrySheetContentProps = {
   store: LedgerStore;
+  baseCurrency?: CurrencyCode;
   config: EntrySheetConfig;
   onDirtyChange: (dirty: boolean) => void;
   onClose: () => void;
@@ -76,6 +89,7 @@ type EntrySheetContentProps = {
 
 export function EntrySheetContent({
   store,
+  baseCurrency = DEFAULT_CURRENCY,
   config,
   onDirtyChange,
   onClose,
@@ -90,12 +104,71 @@ export function EntrySheetContent({
         ? 'refund'
         : config.entry.kind;
 
-  const initialAmountStr =
-    config.type === 'createRefund'
-      ? centsToEditableString(config.refundableRemainingCents)
-      : config.type === 'editEntry'
-        ? centsToEditableString(config.entry.amountCents)
-        : '';
+  // Determine whether editEntry or full-amount createRefund starts in a foreign currency
+  const initialCurrencySetup = useMemo<{
+    currency: CurrencyCode;
+    amountStr: string;
+    rateStr: string;
+  }>(() => {
+    if (config.type === 'editEntry') {
+      const e = config.entry;
+      if (
+        e.originalCurrency &&
+        e.originalCurrency !== baseCurrency &&
+        e.originalAmountCents !== null &&
+        e.exchangeRate
+      ) {
+        return {
+          currency: e.originalCurrency,
+          amountStr: centsToEditableString(e.originalAmountCents),
+          rateStr: e.exchangeRate,
+        };
+      }
+      return {
+        currency: baseCurrency,
+        amountStr: centsToEditableString(e.amountCents),
+        rateStr: '1',
+      };
+    }
+
+    if (config.type === 'createRefund') {
+      const orig = config.originalEntry;
+      if (
+        config.refundableRemainingCents === orig.amountCents &&
+        orig.originalCurrency &&
+        orig.originalCurrency !== baseCurrency &&
+        orig.originalAmountCents !== null &&
+        orig.exchangeRate
+      ) {
+        const parsedRate = parseExchangeRate(orig.exchangeRate);
+        const converted = parsedRate.ok
+          ? convertCentsWithRate(orig.originalAmountCents, parsedRate.micros)
+          : null;
+        if (converted?.ok && converted.cents <= config.refundableRemainingCents) {
+          return {
+            currency: orig.originalCurrency,
+            amountStr: centsToEditableString(orig.originalAmountCents),
+            rateStr: orig.exchangeRate,
+          };
+        }
+      }
+      return {
+        currency: baseCurrency,
+        amountStr: centsToEditableString(config.refundableRemainingCents),
+        rateStr: '1',
+      };
+    }
+
+    return {
+      currency: baseCurrency,
+      amountStr: '',
+      rateStr: '1',
+    };
+  }, [baseCurrency, config]);
+
+  const initialCurrency = initialCurrencySetup.currency;
+  const initialAmountStr = initialCurrencySetup.amountStr;
+  const initialExchangeRateStr = initialCurrencySetup.rateStr;
 
   const initialTitleStr =
     config.type === 'createRefund'
@@ -119,12 +192,15 @@ export function EntrySheetContent({
   const initialNote = config.type === 'editEntry' ? config.entry.note ?? '' : '';
 
   const amountNativeState = useNativeState(initialAmountStr);
+  const exchangeRateNativeState = useNativeState(initialExchangeRateStr);
   const titleNativeState = useNativeState(initialTitleStr);
   const merchantNativeState = useNativeState(initialMerchant);
   const noteNativeState = useNativeState(initialNote);
 
   const [kind, setKind] = useState<EntryKind>(initialKind);
+  const [selectedCurrency, setSelectedCurrency] = useState<CurrencyCode>(initialCurrency);
   const [amountRaw, setAmountRaw] = useState(initialAmountStr);
+  const [exchangeRateRaw, setExchangeRateRaw] = useState(initialExchangeRateStr);
   const [title, setTitle] = useState(initialTitleStr);
   const [projectChoice, setProjectChoice] = useState(initialProjectChoice);
   const [occurredOn, setOccurredOn] = useState(initialDateStr);
@@ -177,10 +253,15 @@ export function EntrySheetContent({
     return activeOnly;
   }, [config, projects]);
 
+  const activeBaseCurrency = ledger?.currency ?? baseCurrency;
+  const isForeignCurrency = selectedCurrency !== activeBaseCurrency;
+
   const isDirty = useMemo(() => {
     return (
       kind !== initialKind ||
+      selectedCurrency !== initialCurrency ||
       amountRaw !== initialAmountStr ||
+      (isForeignCurrency && exchangeRateRaw !== initialExchangeRateStr) ||
       title !== initialTitleStr ||
       projectChoice !== initialProjectChoice ||
       occurredOn !== initialDateStr ||
@@ -190,20 +271,25 @@ export function EntrySheetContent({
     );
   }, [
     amountRaw,
+    exchangeRateRaw,
     initialAmountStr,
+    initialCurrency,
     initialDateStr,
+    initialExchangeRateStr,
     initialKind,
     initialMerchant,
     initialNote,
     initialProjectChoice,
     initialQuantity,
     initialTitleStr,
+    isForeignCurrency,
     kind,
     merchant,
     note,
     occurredOn,
     projectChoice,
     quantity,
+    selectedCurrency,
     title,
   ]);
 
@@ -212,10 +298,73 @@ export function EntrySheetContent({
     return () => onDirtyChange(false);
   }, [isDirty, onDirtyChange]);
 
-  const parsedAmount = useMemo(
-    () => (amountRaw.trim().length > 0 ? parseMoneyToCents(amountRaw, { allowZero: false }) : null),
-    [amountRaw],
+  const handleCurrencyChange = useCallback(
+    (nextCurrency: CurrencyCode) => {
+      if (nextCurrency === selectedCurrency) return;
+      setSelectedCurrency(nextCurrency);
+      setValidationError(null);
+      if (nextCurrency === activeBaseCurrency) {
+        setExchangeRateRaw('1');
+        exchangeRateNativeState.set('1');
+      } else {
+        const preservedRate =
+          config.type === 'editEntry' &&
+          config.entry.originalCurrency === nextCurrency &&
+          config.entry.exchangeRate
+            ? config.entry.exchangeRate
+            : config.type === 'createRefund' &&
+                config.originalEntry.originalCurrency === nextCurrency &&
+                config.originalEntry.exchangeRate
+              ? config.originalEntry.exchangeRate
+              : getSuggestedExchangeRate(nextCurrency, activeBaseCurrency);
+        setExchangeRateRaw(preservedRate);
+        exchangeRateNativeState.set(preservedRate);
+      }
+    },
+    [activeBaseCurrency, config, exchangeRateNativeState, selectedCurrency],
   );
+
+  const parsedInputAmount = useMemo(
+    () =>
+      amountRaw.trim().length > 0
+        ? parseMoneyToCents(amountRaw, { allowZero: false, currency: selectedCurrency })
+        : null,
+    [amountRaw, selectedCurrency],
+  );
+
+  const parsedExchangeRate = useMemo(
+    () => (isForeignCurrency ? parseExchangeRate(exchangeRateRaw) : null),
+    [exchangeRateRaw, isForeignCurrency],
+  );
+
+  const convertedBaseAmount = useMemo(() => {
+    if (!parsedInputAmount || !parsedInputAmount.ok) return null;
+    if (!isForeignCurrency) return parsedInputAmount;
+    if (!parsedExchangeRate || !parsedExchangeRate.ok) return null;
+    return convertCentsWithRate(parsedInputAmount.cents, parsedExchangeRate.micros);
+  }, [isForeignCurrency, parsedExchangeRate, parsedInputAmount]);
+
+  const resolvedForeignFields = useMemo<ForeignCurrencyFields>(() => {
+    if (!isForeignCurrency) {
+      return {
+        originalCurrency: null,
+        originalAmountCents: null,
+        exchangeRate: null,
+      };
+    }
+    if (!parsedInputAmount?.ok || !parsedExchangeRate?.ok) {
+      return {
+        originalCurrency: null,
+        originalAmountCents: null,
+        exchangeRate: null,
+      };
+    }
+    return {
+      originalCurrency: selectedCurrency,
+      originalAmountCents: parsedInputAmount.cents,
+      exchangeRate: parsedExchangeRate.normalized,
+    };
+  }, [isForeignCurrency, parsedExchangeRate, parsedInputAmount, selectedCurrency]);
 
   const resolvedProjectId: string | null | undefined = useMemo(() => {
     if (kind !== 'expense') return null;
@@ -263,7 +412,7 @@ export function EntrySheetContent({
   useEffect(() => {
     const reqId = ++previewReqRef.current;
 
-    if (!parsedAmount || !parsedAmount.ok) {
+    if (!convertedBaseAmount || !convertedBaseAmount.ok) {
       setPreview(null);
       return;
     }
@@ -277,43 +426,47 @@ export function EntrySheetContent({
         if (kind === 'expense') {
           return store.previewSaveExpense({
             title: title.trim() || '预览',
-            amountCents: parsedAmount.cents,
+            amountCents: convertedBaseAmount.cents,
             projectId: resolvedProjectId ?? null,
             quantity,
             merchant,
             note,
             occurredOn,
             autoExtendOpenedOn: true,
+            ...resolvedForeignFields,
           });
         }
         return store.previewSaveIncome({
           title: title.trim() || '预览',
-          amountCents: parsedAmount.cents,
+          amountCents: convertedBaseAmount.cents,
           merchant,
           note,
           occurredOn,
           autoExtendOpenedOn: true,
+          ...resolvedForeignFields,
         });
       }
       if (config.type === 'createRefund') {
         return store.previewSaveRefund({
           refundOf: config.originalEntry.id,
           title: title.trim() || '预览',
-          amountCents: parsedAmount.cents,
+          amountCents: convertedBaseAmount.cents,
           note,
           occurredOn,
+          ...resolvedForeignFields,
         });
       }
       return store.previewUpdateEntry({
         id: config.entry.id,
         title: title.trim() || config.entry.title,
-        amountCents: parsedAmount.cents,
+        amountCents: convertedBaseAmount.cents,
         projectId: kind === 'expense' ? resolvedProjectId ?? null : null,
         quantity: kind === 'expense' ? quantity : 1,
         merchant: kind === 'refund' ? null : merchant,
         note,
         occurredOn,
         autoExtendOpenedOn: kind !== 'refund',
+        ...resolvedForeignFields,
       });
     };
 
@@ -330,12 +483,13 @@ export function EntrySheetContent({
       });
   }, [
     config,
+    convertedBaseAmount,
     kind,
     merchant,
     note,
     occurredOn,
-    parsedAmount,
     quantity,
+    resolvedForeignFields,
     resolvedProjectId,
     revision,
     store,
@@ -345,6 +499,7 @@ export function EntrySheetContent({
   const validateAndPreview = useCallback(async (): Promise<{
     cents: number;
     cleanTitle: string;
+    foreign: ForeignCurrencyFields;
     freshPreview: ImpactPreview;
     checkedRevision: number;
   } | null> => {
@@ -359,11 +514,41 @@ export function EntrySheetContent({
       );
       return null;
     }
-    const parsed = parseMoneyToCents(amountRaw, { allowZero: false });
-    if (!parsed.ok) {
-      setValidationError(parsed.error);
+    const parsedInput = parseMoneyToCents(amountRaw, {
+      allowZero: false,
+      currency: selectedCurrency,
+    });
+    if (!parsedInput.ok) {
+      setValidationError(parsedInput.error);
       return null;
     }
+
+    let baseCents = parsedInput.cents;
+    let foreign: ForeignCurrencyFields = {
+      originalCurrency: null,
+      originalAmountCents: null,
+      exchangeRate: null,
+    };
+
+    if (isForeignCurrency) {
+      const rateRes = parseExchangeRate(exchangeRateRaw);
+      if (!rateRes.ok) {
+        setValidationError(rateRes.error);
+        return null;
+      }
+      const convRes = convertCentsWithRate(parsedInput.cents, rateRes.micros);
+      if (!convRes.ok) {
+        setValidationError(convRes.error);
+        return null;
+      }
+      baseCents = convRes.cents;
+      foreign = {
+        originalCurrency: selectedCurrency,
+        originalAmountCents: parsedInput.cents,
+        exchangeRate: rateRes.normalized,
+      };
+    }
+
     if (kind === 'expense' && resolvedProjectId === undefined) {
       setValidationError('请选择所属项目或“非项目”');
       return null;
@@ -376,60 +561,67 @@ export function EntrySheetContent({
         kind === 'expense'
           ? await store.previewSaveExpense({
               title: cleanTitle,
-              amountCents: parsed.cents,
+              amountCents: baseCents,
               projectId: resolvedProjectId ?? null,
               quantity,
               merchant,
               note,
               occurredOn,
               autoExtendOpenedOn: true,
+              ...foreign,
             })
           : await store.previewSaveIncome({
               title: cleanTitle,
-              amountCents: parsed.cents,
+              amountCents: baseCents,
               merchant,
               note,
               occurredOn,
               autoExtendOpenedOn: true,
+              ...foreign,
             });
     } else if (config.type === 'createRefund') {
       freshPreview = await store.previewSaveRefund({
         refundOf: config.originalEntry.id,
         title: cleanTitle,
-        amountCents: parsed.cents,
+        amountCents: baseCents,
         note,
         occurredOn,
+        ...foreign,
       });
     } else {
       freshPreview = await store.previewUpdateEntry({
         id: config.entry.id,
         title: cleanTitle,
-        amountCents: parsed.cents,
+        amountCents: baseCents,
         projectId: kind === 'expense' ? resolvedProjectId ?? null : null,
         quantity: kind === 'expense' ? quantity : 1,
         merchant: kind === 'refund' ? null : merchant,
         note,
         occurredOn,
         autoExtendOpenedOn: kind !== 'refund',
+        ...foreign,
       });
     }
 
-    return { cents: parsed.cents, cleanTitle, freshPreview, checkedRevision };
+    return { cents: baseCents, cleanTitle, foreign, freshPreview, checkedRevision };
   }, [
     amountRaw,
     config,
+    exchangeRateRaw,
+    isForeignCurrency,
     kind,
     merchant,
     note,
     occurredOn,
     quantity,
     resolvedProjectId,
+    selectedCurrency,
     store,
     title,
   ]);
 
   const commitWrite = useCallback(
-    async (cents: number, cleanTitle: string) => {
+    async (cents: number, cleanTitle: string, foreign: ForeignCurrencyFields) => {
       if (config.type === 'createEntry') {
         if (kind === 'expense') {
           await store.saveExpense({
@@ -442,6 +634,7 @@ export function EntrySheetContent({
             note,
             occurredOn,
             autoExtendOpenedOn: true,
+            ...foreign,
           });
         } else {
           await store.saveIncome({
@@ -452,6 +645,7 @@ export function EntrySheetContent({
             note,
             occurredOn,
             autoExtendOpenedOn: true,
+            ...foreign,
           });
         }
       } else if (config.type === 'createRefund') {
@@ -462,6 +656,7 @@ export function EntrySheetContent({
           amountCents: cents,
           note,
           occurredOn,
+          ...foreign,
         });
       } else {
         await store.updateEntry({
@@ -474,6 +669,7 @@ export function EntrySheetContent({
           note,
           occurredOn,
           autoExtendOpenedOn: kind !== 'refund',
+          ...foreign,
         });
       }
     },
@@ -496,7 +692,7 @@ export function EntrySheetContent({
         return;
       }
 
-      await commitWrite(checked.cents, checked.cleanTitle);
+      await commitWrite(checked.cents, checked.cleanTitle, checked.foreign);
       onClose();
     } catch (err) {
       setValidationError(getErrorMessage(err, '保存失败，请检查输入后重试'));
@@ -524,7 +720,7 @@ export function EntrySheetContent({
         return;
       }
 
-      await commitWrite(checked.cents, checked.cleanTitle);
+      await commitWrite(checked.cents, checked.cleanTitle, checked.foreign);
       setPendingWarning(null);
       onClose();
     } catch (err) {
@@ -555,8 +751,18 @@ export function EntrySheetContent({
             : '编辑退款'
         : '记一笔';
 
-  const amountLabel =
-    kind === 'expense' ? '实付总额' : kind === 'income' ? '实收金额' : '退款金额';
+  const selectedCurrencyMeta = getCurrencyMeta(selectedCurrency);
+  const baseCurrencyMeta = getCurrencyMeta(activeBaseCurrency);
+
+  const amountLabel = isForeignCurrency
+    ? `原币金额（${selectedCurrency}）`
+    : kind === 'expense'
+      ? '实付总额'
+      : kind === 'income'
+        ? '实收金额'
+        : '退款金额';
+  const amountPlaceholder =
+    selectedCurrencyMeta.displayDecimals === 0 ? '例如 5000' : '0.00';
   const titleLabel =
     kind === 'expense' ? '名称' : kind === 'income' ? '收入来源' : '退款说明';
   const titlePlaceholder =
@@ -567,15 +773,15 @@ export function EntrySheetContent({
         : '如 部分退款、退货退款';
 
   const avgUnitPrice =
-    kind === 'expense' && parsedAmount?.ok
-      ? formatUnitPrice(parsedAmount.cents, quantity)
+    kind === 'expense' && convertedBaseAmount?.ok
+      ? formatUnitPrice(convertedBaseAmount.cents, quantity, activeBaseCurrency)
       : null;
 
   const warningMessage = pendingWarning
     ? [
         ...pendingWarning.preview.warnings.map(w => `• ${w.message}`),
         '',
-        `记后资金余额：${formatCents(pendingWarning.preview.projectedBalanceCents)}`,
+        `记后资金余额：${formatCents(pendingWarning.preview.projectedBalanceCents, pendingWarning.preview.currency)}`,
         '如该笔交易已真实发生，仍可据实保存。',
       ].join('\n')
     : '';
@@ -626,21 +832,42 @@ export function EntrySheetContent({
                       </LabeledContent>
                       <LabeledContent label="原实付 / 剩余可退">
                         <Text modifiers={[monospacedDigit()]}>
-                          {formatCents(config.originalEntry.amountCents)} /{' '}
-                          {formatCents(config.refundableRemainingCents)}
+                          {formatCents(config.originalEntry.amountCents, activeBaseCurrency)} /{' '}
+                          {formatCents(config.refundableRemainingCents, activeBaseCurrency)}
                         </Text>
                       </LabeledContent>
+                      {config.originalEntry.originalCurrency &&
+                      config.originalEntry.originalAmountCents !== null &&
+                      config.originalEntry.exchangeRate ? (
+                        <LabeledContent label="原单外币">
+                          <Text
+                            modifiers={[
+                              monospacedDigit(),
+                              foregroundStyle({ type: 'hierarchical', style: 'secondary' }),
+                            ]}>
+                            {formatCents(
+                              config.originalEntry.originalAmountCents,
+                              config.originalEntry.originalCurrency,
+                            )}{' '}
+                            · 汇率 {config.originalEntry.exchangeRate}
+                          </Text>
+                        </LabeledContent>
+                      ) : null}
                     </Section>
                   ) : null}
 
                   <Section
                     footer={
-                      kind === 'expense' ? (
+                      isForeignCurrency ? (
+                        <Text>
+                          参考汇率仅作默认预填，可按银行或卡组织实际结算汇率修改；余额与项目预算统一按{baseCurrencyMeta.name}（{activeBaseCurrency}）入账并保留原币明细。
+                        </Text>
+                      ) : kind === 'expense' ? (
                         <Text>
                           实付总额请填写实际支付的总金额（已包含优惠或一起付的费用），不会再乘数量。
                         </Text>
                       ) : kind === 'income' ? (
-                        <Text>首版收入统一归入共享资金，不增加单个项目预算。</Text>
+                        <Text>收入统一归入共享资金，不增加单个项目预算。</Text>
                       ) : (
                         <Text>按实际到账日期计入共享资金，并自动冲减原支出所属项目成本。</Text>
                       )
@@ -667,7 +894,7 @@ export function EntrySheetContent({
                       <TextField
                         ref={amountFieldRef}
                         text={amountNativeState}
-                        placeholder="0.00"
+                        placeholder={amountPlaceholder}
                         onTextChange={val => {
                           setAmountRaw(val);
                           setValidationError(null);
@@ -675,6 +902,67 @@ export function EntrySheetContent({
                         modifiers={[keyboardType('decimal-pad'), submitLabel('done')]}
                       />
                     </LabeledContent>
+
+                    <Picker
+                      label="币种"
+                      selection={selectedCurrency}
+                      onSelectionChange={val => {
+                        if (isSupportedCurrency(val)) {
+                          handleCurrencyChange(val);
+                        }
+                      }}
+                      modifiers={[pickerStyle('menu')]}>
+                      {CURRENCIES.map(item => (
+                        <Text key={item.code} modifiers={[tag(item.code)]}>
+                          {formatCurrencyPickerLabel(item.code)}
+                        </Text>
+                      ))}
+                    </Picker>
+
+                    {isForeignCurrency ? (
+                      <>
+                        <LabeledContent
+                          label={`汇率（1 ${selectedCurrency}→${activeBaseCurrency}）`}>
+                          <TextField
+                            text={exchangeRateNativeState}
+                            placeholder="例如 7.25"
+                            onTextChange={val => {
+                              setExchangeRateRaw(val);
+                              setValidationError(null);
+                            }}
+                            modifiers={[keyboardType('decimal-pad'), submitLabel('done')]}
+                          />
+                        </LabeledContent>
+
+                        <LabeledContent label={`折合${baseCurrencyMeta.name}（入账）`}>
+                          {convertedBaseAmount?.ok ? (
+                            <Text
+                              modifiers={[
+                                font({ textStyle: 'body', weight: 'semibold' }),
+                                monospacedDigit(),
+                              ]}>
+                              {formatCents(convertedBaseAmount.cents, activeBaseCurrency)}
+                            </Text>
+                          ) : (
+                            <Text
+                              modifiers={[
+                                font({ textStyle: 'footnote' }),
+                                foregroundStyle(
+                                  parsedExchangeRate && !parsedExchangeRate.ok
+                                    ? 'red'
+                                    : { type: 'hierarchical', style: 'secondary' },
+                                ),
+                              ]}>
+                              {parsedExchangeRate && !parsedExchangeRate.ok
+                                ? parsedExchangeRate.error
+                                : convertedBaseAmount && !convertedBaseAmount.ok
+                                  ? convertedBaseAmount.error
+                                  : '输入原币金额后自动折算'}
+                            </Text>
+                          )}
+                        </LabeledContent>
+                      </>
+                    ) : null}
 
                     {kind === 'expense' ? (
                       <Picker

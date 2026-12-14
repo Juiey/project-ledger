@@ -1,8 +1,11 @@
 import { validateBackupDocument } from '../backup/validate';
+import { type CurrencyCode, DEFAULT_CURRENCY } from '../ledger/currencies';
 import { compareDateStrings, getTodayDateString } from '../ledger/dates';
 import { assertValidCents, formatCents } from '../ledger/money';
 import {
   buildImpactPreview,
+  normalizeCurrencyCode,
+  normalizeForeignCurrencyFields,
   normalizeOptionalText,
   normalizeQuantity,
   normalizeRequiredText,
@@ -11,7 +14,7 @@ import {
   validateProjectFields,
 } from '../ledger/rules';
 import {
-  type BackupDocumentV1,
+  type BackupDocumentV2,
   type CreateProjectInput,
   type EntryDetail,
   type EntryFilter,
@@ -19,6 +22,7 @@ import {
   type EntryListItem,
   type EntryPageCursor,
   type FilteredEntriesResult,
+  type ForeignCurrencyFields,
   type ImpactPreview,
   type LedgerConfig,
   LedgerError,
@@ -64,6 +68,9 @@ type RawEntryRow = {
   merchant: string | null;
   note: string | null;
   occurred_on: string;
+  original_currency: string | null;
+  original_amount_cents: number | null;
+  exchange_rate: string | null;
   created_at: number;
   updated_at: number;
 };
@@ -210,7 +217,7 @@ export class LedgerStore {
     return this.enqueue(() => getEarliestEntryDate(this.conn));
   }
 
-  async exportBackupDocument(): Promise<BackupDocumentV1> {
+  async exportBackupDocument(): Promise<BackupDocumentV2> {
     return this.enqueue(async () => {
       const raw = await exportRawLedgerData(this.conn);
       if (!raw.ledger) {
@@ -218,9 +225,9 @@ export class LedgerStore {
       }
       return {
         format: 'project-ledger-backup',
-        version: 1,
+        version: 2,
         exportedAt: new Date(this.nowMs()).toISOString(),
-        currency: 'CNY',
+        currency: raw.ledger.currency,
         ledger: raw.ledger,
         projects: raw.projects,
         entries: raw.entries,
@@ -230,9 +237,17 @@ export class LedgerStore {
 
   // ---- Ledger Opening ----
 
-  async initializeLedger(input: { openingCents: number; openedOn?: string }): Promise<LedgerConfig> {
+  async initializeLedger(input: {
+    openingCents: number;
+    openedOn?: string;
+    currency?: CurrencyCode;
+  }): Promise<LedgerConfig> {
     const result = await this.enqueue(async () => {
-      assertValidCents(input.openingCents, { allowZero: true, label: '初始资金' });
+      const currency =
+        input.currency === undefined
+          ? DEFAULT_CURRENCY
+          : normalizeCurrencyCode(input.currency, '主币种');
+      assertValidCents(input.openingCents, { allowZero: true, label: '初始资金', currency });
       const today = this.getToday();
       const openedOn = input.openedOn ?? today;
       validateOpeningDate(openedOn, null, today);
@@ -243,8 +258,8 @@ export class LedgerStore {
           throw new LedgerError('ALREADY_INITIALIZED', '账本已完成初始设置，请在设置页修改初始资金');
         }
         await this.conn.runAsync(
-          `INSERT INTO ledger (id, opening_cents, opened_on, currency) VALUES (1, ?, ?, 'CNY');`,
-          [input.openingCents, openedOn],
+          `INSERT INTO ledger (id, opening_cents, opened_on, currency) VALUES (1, ?, ?, ?);`,
+          [input.openingCents, openedOn, currency],
         );
         await this.verifyConsistency();
       });
@@ -262,19 +277,29 @@ export class LedgerStore {
   async previewUpdateOpeningLedger(input: {
     openingCents: number;
     openedOn?: string;
+    currency?: CurrencyCode;
   }): Promise<ImpactPreview> {
     return this.enqueue(async () => {
-      assertValidCents(input.openingCents, { allowZero: true, label: '初始资金' });
       const summary = await getCashSummary(this.conn);
       if (!summary) {
         throw new LedgerError('NOT_INITIALIZED', '账本尚未初始化');
       }
+      const nextCurrency =
+        input.currency === undefined
+          ? summary.ledger.currency
+          : normalizeCurrencyCode(input.currency, '主币种');
+      assertValidCents(input.openingCents, {
+        allowZero: true,
+        label: '初始资金',
+        currency: nextCurrency,
+      });
       const earliest = await getEarliestEntryDate(this.conn);
       const openedOn = input.openedOn ?? summary.ledger.openedOn;
       validateOpeningDate(openedOn, earliest, this.getToday());
 
       const delta = input.openingCents - summary.ledger.openingCents;
       return buildImpactPreview({
+        currency: nextCurrency,
         currentBalanceCents: summary.balanceCents,
         balanceDeltaCents: delta,
         projectChanges: [],
@@ -285,20 +310,29 @@ export class LedgerStore {
   async updateOpeningLedger(input: {
     openingCents: number;
     openedOn?: string;
+    currency?: CurrencyCode;
   }): Promise<LedgerConfig> {
     const result = await this.enqueue(async () => {
-      assertValidCents(input.openingCents, { allowZero: true, label: '初始资金' });
       const today = this.getToday();
 
       await this.conn.withTransactionAsync(async () => {
         const existing = await this.requireLedger();
+        const nextCurrency =
+          input.currency === undefined
+            ? existing.currency
+            : normalizeCurrencyCode(input.currency, '主币种');
+        assertValidCents(input.openingCents, {
+          allowZero: true,
+          label: '初始资金',
+          currency: nextCurrency,
+        });
         const earliest = await getEarliestEntryDate(this.conn);
         const nextOpenedOn = input.openedOn ?? existing.openedOn;
         validateOpeningDate(nextOpenedOn, earliest, today);
 
         await this.conn.runAsync(
-          `UPDATE ledger SET opening_cents = ?, opened_on = ? WHERE id = 1;`,
-          [input.openingCents, nextOpenedOn],
+          `UPDATE ledger SET opening_cents = ?, opened_on = ?, currency = ? WHERE id = 1;`,
+          [input.openingCents, nextOpenedOn, nextCurrency],
         );
         await this.verifyConsistency();
       });
@@ -437,7 +471,12 @@ export class LedgerStore {
       if (!summary) {
         throw new LedgerError('NOT_INITIALIZED', '账本尚未初始化');
       }
-      assertValidCents(input.amountCents, { allowZero: false, label: '实付总额' });
+      assertValidCents(input.amountCents, {
+        allowZero: false,
+        label: '实付总额',
+        currency: summary.ledger.currency,
+      });
+      normalizeForeignCurrencyFields(summary.ledger.currency, input);
       const effectiveOpenedOn = this.resolveEffectiveOpenedOn(
         summary.ledger.openedOn,
         input.occurredOn,
@@ -464,6 +503,7 @@ export class LedgerStore {
       }
 
       return buildImpactPreview({
+        currency: summary.ledger.currency,
         currentBalanceCents: summary.balanceCents,
         balanceDeltaCents: -input.amountCents,
         projectChanges,
@@ -485,6 +525,12 @@ export class LedgerStore {
 
       await this.conn.withTransactionAsync(async () => {
         const ledger = await this.requireLedger();
+        assertValidCents(input.amountCents, {
+          allowZero: false,
+          label: '实付总额',
+          currency: ledger.currency,
+        });
+        const foreign = normalizeForeignCurrencyFields(ledger.currency, input);
         const effectiveOpenedOn = this.resolveEffectiveOpenedOn(
           ledger.openedOn,
           input.occurredOn,
@@ -510,7 +556,10 @@ export class LedgerStore {
             existing.quantity === quantity &&
             existing.merchant === merchant &&
             existing.note === note &&
-            existing.occurred_on === input.occurredOn
+            existing.occurred_on === input.occurredOn &&
+            existing.original_currency === foreign.originalCurrency &&
+            existing.original_amount_cents === foreign.originalAmountCents &&
+            existing.exchange_rate === foreign.exchangeRate
           ) {
             return;
           }
@@ -534,9 +583,25 @@ export class LedgerStore {
         await this.conn.runAsync(
           `INSERT INTO entries (
              id, kind, title, amount_cents, project_id, refund_of,
-             quantity, merchant, note, occurred_on, created_at, updated_at
-           ) VALUES (?, 'expense', ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?);`,
-          [id, title, input.amountCents, projectId, quantity, merchant, note, input.occurredOn, now, now],
+             quantity, merchant, note, occurred_on,
+             original_currency, original_amount_cents, exchange_rate,
+             created_at, updated_at
+           ) VALUES (?, 'expense', ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+          [
+            id,
+            title,
+            input.amountCents,
+            projectId,
+            quantity,
+            merchant,
+            note,
+            input.occurredOn,
+            foreign.originalCurrency,
+            foreign.originalAmountCents,
+            foreign.exchangeRate,
+            now,
+            now,
+          ],
         );
         inserted = true;
         await this.verifyConsistency();
@@ -561,7 +626,12 @@ export class LedgerStore {
       if (!summary) {
         throw new LedgerError('NOT_INITIALIZED', '账本尚未初始化');
       }
-      assertValidCents(input.amountCents, { allowZero: false, label: '实收金额' });
+      assertValidCents(input.amountCents, {
+        allowZero: false,
+        label: '实收金额',
+        currency: summary.ledger.currency,
+      });
+      normalizeForeignCurrencyFields(summary.ledger.currency, input);
       const effectiveOpenedOn = this.resolveEffectiveOpenedOn(
         summary.ledger.openedOn,
         input.occurredOn,
@@ -570,6 +640,7 @@ export class LedgerStore {
       validateOccurredOn(input.occurredOn, effectiveOpenedOn, this.getToday());
 
       return buildImpactPreview({
+        currency: summary.ledger.currency,
         currentBalanceCents: summary.balanceCents,
         balanceDeltaCents: input.amountCents,
         projectChanges: [],
@@ -589,6 +660,12 @@ export class LedgerStore {
 
       await this.conn.withTransactionAsync(async () => {
         const ledger = await this.requireLedger();
+        assertValidCents(input.amountCents, {
+          allowZero: false,
+          label: '实收金额',
+          currency: ledger.currency,
+        });
+        const foreign = normalizeForeignCurrencyFields(ledger.currency, input);
         const effectiveOpenedOn = this.resolveEffectiveOpenedOn(
           ledger.openedOn,
           input.occurredOn,
@@ -612,7 +689,10 @@ export class LedgerStore {
             existing.amount_cents === input.amountCents &&
             existing.merchant === merchant &&
             existing.note === note &&
-            existing.occurred_on === input.occurredOn
+            existing.occurred_on === input.occurredOn &&
+            existing.original_currency === foreign.originalCurrency &&
+            existing.original_amount_cents === foreign.originalAmountCents &&
+            existing.exchange_rate === foreign.exchangeRate
           ) {
             return;
           }
@@ -623,9 +703,23 @@ export class LedgerStore {
         await this.conn.runAsync(
           `INSERT INTO entries (
              id, kind, title, amount_cents, project_id, refund_of,
-             quantity, merchant, note, occurred_on, created_at, updated_at
-           ) VALUES (?, 'income', ?, ?, NULL, NULL, 1, ?, ?, ?, ?, ?);`,
-          [id, title, input.amountCents, merchant, note, input.occurredOn, now, now],
+             quantity, merchant, note, occurred_on,
+             original_currency, original_amount_cents, exchange_rate,
+             created_at, updated_at
+           ) VALUES (?, 'income', ?, ?, NULL, NULL, 1, ?, ?, ?, ?, ?, ?, ?, ?);`,
+          [
+            id,
+            title,
+            input.amountCents,
+            merchant,
+            note,
+            input.occurredOn,
+            foreign.originalCurrency,
+            foreign.originalAmountCents,
+            foreign.exchangeRate,
+            now,
+            now,
+          ],
         );
         inserted = true;
         await this.verifyConsistency();
@@ -650,7 +744,12 @@ export class LedgerStore {
       if (!summary) {
         throw new LedgerError('NOT_INITIALIZED', '账本尚未初始化');
       }
-      assertValidCents(input.amountCents, { allowZero: false, label: '退款金额' });
+      assertValidCents(input.amountCents, {
+        allowZero: false,
+        label: '退款金额',
+        currency: summary.ledger.currency,
+      });
+      normalizeForeignCurrencyFields(summary.ledger.currency, input);
       validateOccurredOn(input.occurredOn, summary.ledger.openedOn, this.getToday());
 
       const orig = await getEntryDetail(this.conn, input.refundOf);
@@ -666,7 +765,7 @@ export class LedgerStore {
       if (input.amountCents > orig.refundableRemainingCents) {
         throw new LedgerError(
           'REFUND_EXCEEDS_ORIGINAL',
-          `退款金额超过剩余可退额度（最多可退 ${formatCents(orig.refundableRemainingCents)}）`,
+          `退款金额超过剩余可退额度（最多可退 ${formatCents(orig.refundableRemainingCents, summary.ledger.currency)}）`,
         );
       }
 
@@ -685,6 +784,7 @@ export class LedgerStore {
       }
 
       return buildImpactPreview({
+        currency: summary.ledger.currency,
         currentBalanceCents: summary.balanceCents,
         balanceDeltaCents: input.amountCents,
         projectChanges,
@@ -703,6 +803,12 @@ export class LedgerStore {
 
       await this.conn.withTransactionAsync(async () => {
         const ledger = await this.requireLedger();
+        assertValidCents(input.amountCents, {
+          allowZero: false,
+          label: '退款金额',
+          currency: ledger.currency,
+        });
+        const foreign = normalizeForeignCurrencyFields(ledger.currency, input);
         validateOccurredOn(input.occurredOn, ledger.openedOn, this.getToday());
 
         const existing = await this.conn.getFirstAsync<RawEntryRow>(
@@ -716,7 +822,10 @@ export class LedgerStore {
             existing.title === title &&
             existing.amount_cents === input.amountCents &&
             existing.note === note &&
-            existing.occurred_on === input.occurredOn
+            existing.occurred_on === input.occurredOn &&
+            existing.original_currency === foreign.originalCurrency &&
+            existing.original_amount_cents === foreign.originalAmountCents &&
+            existing.exchange_rate === foreign.exchangeRate
           ) {
             return;
           }
@@ -747,7 +856,7 @@ export class LedgerStore {
         if (input.amountCents > remainingRefundable) {
           throw new LedgerError(
             'REFUND_EXCEEDS_ORIGINAL',
-            `累计退款不能超过原支出实付金额（当前最多可退 ${formatCents(Math.max(0, remainingRefundable))}）`,
+            `累计退款不能超过原支出实付金额（当前最多可退 ${formatCents(Math.max(0, remainingRefundable), ledger.currency)}）`,
           );
         }
 
@@ -755,9 +864,23 @@ export class LedgerStore {
         await this.conn.runAsync(
           `INSERT INTO entries (
              id, kind, title, amount_cents, project_id, refund_of,
-             quantity, merchant, note, occurred_on, created_at, updated_at
-           ) VALUES (?, 'refund', ?, ?, NULL, ?, 1, NULL, ?, ?, ?, ?);`,
-          [id, title, input.amountCents, original.id, note, input.occurredOn, now, now],
+             quantity, merchant, note, occurred_on,
+             original_currency, original_amount_cents, exchange_rate,
+             created_at, updated_at
+           ) VALUES (?, 'refund', ?, ?, NULL, ?, 1, NULL, ?, ?, ?, ?, ?, ?, ?);`,
+          [
+            id,
+            title,
+            input.amountCents,
+            original.id,
+            note,
+            input.occurredOn,
+            foreign.originalCurrency,
+            foreign.originalAmountCents,
+            foreign.exchangeRate,
+            now,
+            now,
+          ],
         );
         inserted = true;
         await this.verifyConsistency();
@@ -786,6 +909,7 @@ export class LedgerStore {
     resolvedMerchant: string | null;
     resolvedNote: string | null;
     resolvedTitle: string;
+    resolvedForeign: ForeignCurrencyFields;
     nextOpenedOn: string | null;
   }> {
     const summary = await getCashSummary(this.conn);
@@ -808,7 +932,28 @@ export class LedgerStore {
           ? '收入来源'
           : '退款说明';
     const resolvedTitle = normalizeRequiredText(input.title, label, 80);
-    assertValidCents(input.amountCents, { allowZero: false, label: '金额' });
+    assertValidCents(input.amountCents, {
+      allowZero: false,
+      label: '金额',
+      currency: summary.ledger.currency,
+    });
+    const hasExplicitForeignInput =
+      input.originalCurrency !== undefined ||
+      input.originalAmountCents !== undefined ||
+      input.exchangeRate !== undefined;
+    const resolvedForeign: ForeignCurrencyFields = hasExplicitForeignInput
+      ? normalizeForeignCurrencyFields(summary.ledger.currency, input)
+      : input.amountCents === existing.amount_cents && existing.original_currency !== null
+        ? {
+            originalCurrency: existing.original_currency as CurrencyCode,
+            originalAmountCents: existing.original_amount_cents,
+            exchangeRate: existing.exchange_rate,
+          }
+        : {
+            originalCurrency: null,
+            originalAmountCents: null,
+            exchangeRate: null,
+          };
     const allowAutoExtend = existing.kind !== 'refund' && input.autoExtendOpenedOn;
     const effectiveOpenedOn = this.resolveEffectiveOpenedOn(
       summary.ledger.openedOn,
@@ -853,7 +998,7 @@ export class LedgerStore {
       if (input.amountCents < totalRefunded) {
         throw new LedgerError(
           'REFUND_EXCEEDS_ORIGINAL',
-          `实付金额不能低于已退金额（已退 ${formatCents(totalRefunded)}）`,
+          `实付金额不能低于已退金额（已退 ${formatCents(totalRefunded, summary.ledger.currency)}）`,
         );
       }
       if (earliestRefund && compareDateStrings(input.occurredOn, earliestRefund) > 0) {
@@ -951,7 +1096,7 @@ export class LedgerStore {
       if (input.amountCents > maxForThisRefund) {
         throw new LedgerError(
           'REFUND_EXCEEDS_ORIGINAL',
-          `累计退款不能超过原支出实付金额（本笔最多可填 ${formatCents(Math.max(0, maxForThisRefund))}）`,
+          `累计退款不能超过原支出实付金额（本笔最多可填 ${formatCents(Math.max(0, maxForThisRefund), summary.ledger.currency)}）`,
         );
       }
 
@@ -972,6 +1117,7 @@ export class LedgerStore {
     }
 
     const preview = buildImpactPreview({
+      currency: summary.ledger.currency,
       currentBalanceCents: summary.balanceCents,
       balanceDeltaCents,
       projectChanges,
@@ -985,6 +1131,7 @@ export class LedgerStore {
       resolvedMerchant,
       resolvedNote,
       resolvedTitle,
+      resolvedForeign,
       nextOpenedOn:
         effectiveOpenedOn !== summary.ledger.openedOn ? effectiveOpenedOn : null,
     };
@@ -1010,7 +1157,9 @@ export class LedgerStore {
         await this.conn.runAsync(
           `UPDATE entries
            SET title = ?, amount_cents = ?, project_id = ?, quantity = ?,
-               merchant = ?, note = ?, occurred_on = ?, updated_at = ?
+               merchant = ?, note = ?, occurred_on = ?,
+               original_currency = ?, original_amount_cents = ?, exchange_rate = ?,
+               updated_at = ?
            WHERE id = ?;`,
           [
             computed.resolvedTitle,
@@ -1020,6 +1169,9 @@ export class LedgerStore {
             computed.resolvedMerchant,
             computed.resolvedNote,
             input.occurredOn,
+            computed.resolvedForeign.originalCurrency,
+            computed.resolvedForeign.originalAmountCents,
+            computed.resolvedForeign.exchangeRate,
             now,
             input.id,
           ],
@@ -1074,6 +1226,7 @@ export class LedgerStore {
     }
 
     const preview = buildImpactPreview({
+      currency: summary.ledger.currency,
       currentBalanceCents: summary.balanceCents,
       balanceDeltaCents,
       projectChanges,
@@ -1115,8 +1268,8 @@ export class LedgerStore {
 
         await this.conn.runAsync(
           `INSERT INTO ledger (id, opening_cents, opened_on, currency)
-           VALUES (1, ?, ?, 'CNY');`,
-          [doc.ledger.openingCents, doc.ledger.openedOn],
+           VALUES (1, ?, ?, ?);`,
+          [doc.ledger.openingCents, doc.ledger.openedOn, doc.ledger.currency],
         );
 
         for (const p of doc.projects) {
@@ -1135,8 +1288,10 @@ export class LedgerStore {
           await this.conn.runAsync(
             `INSERT INTO entries (
                id, kind, title, amount_cents, project_id, refund_of,
-               quantity, merchant, note, occurred_on, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+               quantity, merchant, note, occurred_on,
+               original_currency, original_amount_cents, exchange_rate,
+               created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
             [
               e.id,
               e.kind,
@@ -1148,6 +1303,9 @@ export class LedgerStore {
               e.merchant,
               e.note,
               e.occurredOn,
+              e.originalCurrency,
+              e.originalAmountCents,
+              e.exchangeRate,
               e.createdAt,
               e.updatedAt,
             ],

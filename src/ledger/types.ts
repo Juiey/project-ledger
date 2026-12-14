@@ -1,10 +1,12 @@
+import { type CurrencyCode } from './currencies';
+
 export type EntryKind = 'expense' | 'income' | 'refund';
 
 export type LedgerConfig = {
   id: 1;
   openingCents: number;
   openedOn: string;
-  currency: 'CNY';
+  currency: CurrencyCode;
 };
 
 export type ProjectRecord = {
@@ -27,7 +29,13 @@ export type ProjectSummary = ProjectRecord & {
   lastActivityAt: number | null;
 };
 
-export type EntryRecord = {
+export type ForeignCurrencyFields = {
+  originalCurrency: CurrencyCode | null;
+  originalAmountCents: number | null;
+  exchangeRate: string | null;
+};
+
+export type EntryRecord = ForeignCurrencyFields & {
   id: string;
   kind: EntryKind;
   title: string;
@@ -53,7 +61,7 @@ export type EntryListItem = EntryRecord & {
   refundCount: number;
   isFullyRefunded: boolean;
   originalTitle: string | null;
-  originalAmountCents: number | null;
+  originalAmountCentsOfParent: number | null;
   originalOccurredOn: string | null;
 };
 
@@ -102,6 +110,7 @@ export type ImpactWarning = {
 };
 
 export type ImpactPreview = {
+  currency: CurrencyCode;
   currentBalanceCents: number;
   projectedBalanceCents: number;
   balanceDeltaCents: number;
@@ -149,7 +158,13 @@ export type UpdateProjectInput = {
   budgetCents: number;
 };
 
-export type SaveExpenseInput = {
+export type OptionalForeignCurrencyInput = {
+  originalCurrency?: CurrencyCode | null;
+  originalAmountCents?: number | null;
+  exchangeRate?: string | null;
+};
+
+export type SaveExpenseInput = OptionalForeignCurrencyInput & {
   id: string;
   title: string;
   amountCents: number;
@@ -162,7 +177,7 @@ export type SaveExpenseInput = {
   autoExtendOpenedOn?: boolean;
 };
 
-export type SaveIncomeInput = {
+export type SaveIncomeInput = OptionalForeignCurrencyInput & {
   id: string;
   title: string;
   amountCents: number;
@@ -173,7 +188,7 @@ export type SaveIncomeInput = {
   autoExtendOpenedOn?: boolean;
 };
 
-export type SaveRefundInput = {
+export type SaveRefundInput = OptionalForeignCurrencyInput & {
   id: string;
   refundOf: string;
   title: string;
@@ -182,7 +197,7 @@ export type SaveRefundInput = {
   occurredOn: string;
 };
 
-export type UpdateEntryInput = {
+export type UpdateEntryInput = OptionalForeignCurrencyInput & {
   id: string;
   title: string;
   amountCents: number;
@@ -195,18 +210,22 @@ export type UpdateEntryInput = {
   autoExtendOpenedOn?: boolean;
 };
 
-export type BackupDocumentV1 = {
+export type BackupDocumentV2 = {
   format: 'project-ledger-backup';
-  version: 1;
+  version: 2;
   exportedAt: string;
-  currency: 'CNY';
+  currency: CurrencyCode;
   ledger: LedgerConfig;
   projects: ProjectRecord[];
   entries: EntryRecord[];
 };
 
+/** Backward-compatible alias for exported backup payload. */
+export type BackupDocumentV1 = BackupDocumentV2;
+
 export type ValidatedBackupSummary = {
-  document: BackupDocumentV1;
+  document: BackupDocumentV2;
+  currency: CurrencyCode;
   exportedAt: string;
   openedOn: string;
   openingCents: number;

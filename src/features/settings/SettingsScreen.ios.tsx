@@ -26,6 +26,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { exportBackupToShareSheet, pickAndValidateBackupFile } from '../../backup/backup';
 import { type LedgerStore } from '../../db/ledger-store';
+import { formatCurrencyPickerLabel } from '../../ledger/currencies';
 import { formatTimestampLocal } from '../../ledger/dates';
 import { formatCents } from '../../ledger/money';
 import { type LedgerOverview } from '../../ledger/types';
@@ -146,22 +147,22 @@ export function SettingsScreen({ store, actions, isActive = true }: SettingsScre
           footer={<Text>深浅色外观自动跟随 iPhone 系统设置，无需在应用内单独切换。</Text>}>
           <LabeledContent label="初始资金">
             <Text modifiers={[monospacedDigit(), textSelection(true)]}>
-              {formatCents(overview.ledger.openingCents)}
+              {formatCents(overview.ledger.openingCents, overview.ledger.currency)}
             </Text>
           </LabeledContent>
           <LabeledContent label="开户日期">
             <Text modifiers={[monospacedDigit()]}>{overview.ledger.openedOn}</Text>
           </LabeledContent>
+          <LabeledContent label="记账主币种">
+            <Text modifiers={[foregroundStyle({ type: 'hierarchical', style: 'secondary' })]}>
+              {formatCurrencyPickerLabel(overview.ledger.currency)}
+            </Text>
+          </LabeledContent>
           <Button
-            label="修改初始资金与开户日"
+            label="修改初始资金、开户日与主币种"
             systemImage="pencil.line"
             onPress={() => actions.openEditOpening(overview.ledger)}
           />
-          <LabeledContent label="记账币种">
-            <Text modifiers={[foregroundStyle({ type: 'hierarchical', style: 'secondary' })]}>
-              人民币（CNY）
-            </Text>
-          </LabeledContent>
           <LabeledContent label="界面外观">
             <Text modifiers={[foregroundStyle({ type: 'hierarchical', style: 'secondary' })]}>
               跟随系统
@@ -205,7 +206,7 @@ export function SettingsScreen({ store, actions, isActive = true }: SettingsScre
                 monospacedDigit(),
                 foregroundStyle(overview.balanceCents < 0 ? 'red' : 'primary'),
               ]}>
-              {formatCents(overview.balanceCents)}
+              {formatCents(overview.balanceCents, overview.ledger.currency)}
             </Text>
           </LabeledContent>
           <LabeledContent label="项目数量">

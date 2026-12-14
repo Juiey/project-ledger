@@ -162,6 +162,7 @@ export function OverviewScreen({
     );
   }
 
+  const currency = overview.ledger.currency;
   const isNegativeBalance = overview.balanceCents < 0;
   const shownProjectsRemaining = overview.topProjects.reduce(
     (sum, p) => sum + Math.max(0, p.remainingCents),
@@ -199,8 +200,8 @@ export function OverviewScreen({
                 ),
               ]}>
               {over
-                ? `超 ${formatCents(project.overBudgetCents)}`
-                : `剩 ${formatCents(project.remainingCents)}`}
+                ? `超 ${formatCents(project.overBudgetCents, currency)}`
+                : `剩 ${formatCents(project.remainingCents, currency)}`}
             </Text>
           </HStack>
         );
@@ -222,7 +223,7 @@ export function OverviewScreen({
               fixedSize({ horizontal: true, vertical: false }),
               foregroundStyle({ type: 'hierarchical', style: 'primary' }),
             ]}>
-            剩 {formatCents(extraProjectsRemaining)}
+            剩 {formatCents(extraProjectsRemaining, currency)}
           </Text>
         </HStack>
       ) : null}
@@ -247,8 +248,8 @@ export function OverviewScreen({
             ),
           ]}>
           {isUnallocatedShortfall
-            ? `缺 ${formatCents(Math.abs(overview.unallocatedCashCents))}`
-            : `剩 ${formatCents(overview.unallocatedCashCents)}`}
+            ? `缺 ${formatCents(Math.abs(overview.unallocatedCashCents), currency)}`
+            : `剩 ${formatCents(overview.unallocatedCashCents, currency)}`}
         </Text>
       </HStack>
     </VStack>
@@ -281,11 +282,11 @@ export function OverviewScreen({
                       foregroundStyle(isNegativeBalance ? 'red' : 'primary'),
                       accessibilityLabel(
                         isNegativeBalance
-                          ? `资金余额负 ${formatCents(Math.abs(overview.balanceCents))}，存在资金缺口`
-                          : `资金余额 ${formatCents(overview.balanceCents)}`,
+                          ? `资金余额负 ${formatCents(Math.abs(overview.balanceCents), currency)}，存在资金缺口`
+                          : `资金余额 ${formatCents(overview.balanceCents, currency)}`,
                       ),
                     ]}>
-                    {formatCents(overview.balanceCents)}
+                    {formatCents(overview.balanceCents, currency)}
                   </Text>
                   {projectRemainingLines}
                 </VStack>
@@ -302,11 +303,11 @@ export function OverviewScreen({
                       foregroundStyle(isNegativeBalance ? 'red' : 'primary'),
                       accessibilityLabel(
                         isNegativeBalance
-                          ? `资金余额负 ${formatCents(Math.abs(overview.balanceCents))}，存在资金缺口`
-                          : `资金余额 ${formatCents(overview.balanceCents)}`,
+                          ? `资金余额负 ${formatCents(Math.abs(overview.balanceCents), currency)}，存在资金缺口`
+                          : `资金余额 ${formatCents(overview.balanceCents, currency)}`,
                       ),
                     ]}>
-                    {formatCents(overview.balanceCents)}
+                    {formatCents(overview.balanceCents, currency)}
                   </Text>
                   <Spacer />
                   {projectRemainingLines}
@@ -324,7 +325,7 @@ export function OverviewScreen({
                       monospacedDigit(),
                       foregroundStyle('red'),
                     ]}>
-                    资金缺口 {formatCents(Math.abs(overview.balanceCents))}
+                    资金缺口 {formatCents(Math.abs(overview.balanceCents), currency)}
                   </Text>
                 </HStack>
               ) : null}
@@ -339,7 +340,7 @@ export function OverviewScreen({
                       monospacedDigit(),
                       foregroundStyle('green'),
                     ]}>
-                    {formatCents(overview.totalIncomeCents)}
+                    {formatCents(overview.totalIncomeCents, currency)}
                   </Text>
                 </LabeledContent>
                 <LabeledContent label="净支出（已扣退款）">
@@ -348,7 +349,7 @@ export function OverviewScreen({
                       font({ textStyle: 'subheadline', weight: 'semibold' }),
                       monospacedDigit(),
                     ]}>
-                    {formatCents(overview.netExpenseCents)}
+                    {formatCents(overview.netExpenseCents, currency)}
                   </Text>
                 </LabeledContent>
               </VStack>
@@ -368,7 +369,7 @@ export function OverviewScreen({
                       monospacedDigit(),
                       foregroundStyle('green'),
                     ]}>
-                    {formatCents(overview.totalIncomeCents)}
+                    {formatCents(overview.totalIncomeCents, currency)}
                   </Text>
                 </VStack>
                 <Spacer />
@@ -385,7 +386,7 @@ export function OverviewScreen({
                       font({ textStyle: 'subheadline', weight: 'semibold' }),
                       monospacedDigit(),
                     ]}>
-                    {formatCents(overview.netExpenseCents)}
+                    {formatCents(overview.netExpenseCents, currency)}
                   </Text>
                 </VStack>
               </HStack>
@@ -398,22 +399,22 @@ export function OverviewScreen({
             onIsExpandedChange={setBreakdownExpanded}>
             <LabeledContent label={`初始资金（${overview.ledger.openedOn}）`}>
               <Text modifiers={[monospacedDigit(), textSelection(true)]}>
-                {formatCents(overview.ledger.openingCents)}
+                {formatCents(overview.ledger.openingCents, currency)}
               </Text>
             </LabeledContent>
             <LabeledContent label="已到账收入">
               <Text modifiers={[monospacedDigit(), foregroundStyle('green'), textSelection(true)]}>
-                +{formatCents(overview.totalIncomeCents)}
+                +{formatCents(overview.totalIncomeCents, currency)}
               </Text>
             </LabeledContent>
             <LabeledContent label="累计实际支出">
               <Text modifiers={[monospacedDigit(), textSelection(true)]}>
-                −{formatCents(overview.totalExpenseCents)}
+                −{formatCents(overview.totalExpenseCents, currency)}
               </Text>
             </LabeledContent>
             <LabeledContent label="已到账退款">
               <Text modifiers={[monospacedDigit(), foregroundStyle('green'), textSelection(true)]}>
-                +{formatCents(overview.totalRefundCents)}
+                +{formatCents(overview.totalRefundCents, currency)}
               </Text>
             </LabeledContent>
             <Divider />
@@ -423,7 +424,7 @@ export function OverviewScreen({
                   monospacedDigit(),
                   foregroundStyle({ type: 'hierarchical', style: 'secondary' }),
                 ]}>
-                {formatCents(overview.allProjectsNetCostCents)}
+                {formatCents(overview.allProjectsNetCostCents, currency)}
               </Text>
             </LabeledContent>
             <LabeledContent label="非项目净支出">
@@ -432,7 +433,7 @@ export function OverviewScreen({
                   monospacedDigit(),
                   foregroundStyle({ type: 'hierarchical', style: 'secondary' }),
                 ]}>
-                {formatCents(overview.nonProjectNetExpenseCents)}
+                {formatCents(overview.nonProjectNetExpenseCents, currency)}
               </Text>
             </LabeledContent>
             <Divider />
@@ -442,7 +443,7 @@ export function OverviewScreen({
                   monospacedDigit(),
                   foregroundStyle({ type: 'hierarchical', style: 'secondary' }),
                 ]}>
-                {formatCents(overview.activeProjectsRemainingCents)}
+                {formatCents(overview.activeProjectsRemainingCents, currency)}
               </Text>
             </LabeledContent>
             <LabeledContent label="非项目可用资金">
@@ -455,7 +456,7 @@ export function OverviewScreen({
                       : { type: 'hierarchical', style: 'secondary' },
                   ),
                 ]}>
-                {formatCents(overview.unallocatedCashCents)}
+                {formatCents(overview.unallocatedCashCents, currency)}
               </Text>
             </LabeledContent>
           </DisclosureGroup>
@@ -498,7 +499,7 @@ export function OverviewScreen({
           ) : (
             overview.topProjects.map(project => (
               <NavigationLink key={project.id} value={projectRoute(project.id)}>
-                <ProjectProgressRow project={project} />
+                <ProjectProgressRow project={project} currency={currency} />
               </NavigationLink>
             ))
           )}
@@ -537,7 +538,7 @@ export function OverviewScreen({
           ) : (
             overview.recentEntries.map(entry => (
               <NavigationLink key={entry.id} value={entryRoute(entry.id)}>
-                <EntryRow entry={entry} todayStr={todayStr} />
+                <EntryRow entry={entry} currency={currency} todayStr={todayStr} />
               </NavigationLink>
             ))
           )}

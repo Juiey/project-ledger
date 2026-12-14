@@ -5,13 +5,18 @@ import { loadModule } from './helpers.mjs';
 
 const {
   parseMoneyToCents,
+  parseExchangeRate,
+  convertCentsWithRate,
   formatCents,
+  formatCashDelta,
   formatEntryAmount,
   centsToEditableString,
   formatUnitPrice,
   computeUsagePercent,
   computeProgressValue,
 } = loadModule('ledger/money.js');
+
+const { getSuggestedExchangeRate, getCurrencyMeta } = loadModule('ledger/currencies.js');
 
 const { isValidDateString, resolveDatePresetRange, formatDaySectionHeader } = loadModule(
   'ledger/dates.js',
@@ -97,4 +102,46 @@ test('date helpers validate Gregorian dates strictly', () => {
   assert.deepEqual(prevMonth, { startDate: '2025-12-01', endDate: '2025-12-31' });
   assert.equal(formatDaySectionHeader('2026-12-14', '2026-12-14'), '今天 · 12月14日');
   assert.equal(formatDaySectionHeader('2026-12-13', '2026-12-14'), '昨天 · 12月13日');
+});
+
+test('multi-currency formatting, exchange rate parsing, and exact BigInt conversion work accurately', () => {
+  assert.equal(formatCents(10_000, 'USD'), '$100.00');
+  assert.equal(formatCents(-8_850, 'HKD'), '−HK$88.50');
+  assert.equal(formatCents(500_000, 'JPY'), 'JP¥5,000');
+  assert.equal(formatCents(500_050, 'JPY'), 'JP¥5,000.50');
+  assert.equal(formatCents(1_200_000, 'KRW'), '₩12,000');
+  assert.equal(formatCashDelta(2_550, 'EUR'), '+€25.50');
+  assert.equal(formatUnitPrice(500_000, 2, 'JPY'), '约 JP¥2,500 / 件');
+  assert.equal(getCurrencyMeta('CNY').name, '人民币');
+
+  assert.deepEqual(parseExchangeRate('7.2500'), {
+    ok: true,
+    micros: 7_250_000,
+    normalized: '7.25',
+  });
+  assert.deepEqual(parseExchangeRate('0.048500'), {
+    ok: true,
+    micros: 48_500,
+    normalized: '0.0485',
+  });
+  assert.deepEqual(parseExchangeRate('1'), {
+    ok: true,
+    micros: 1_000_000,
+    normalized: '1',
+  });
+
+  for (const bad of ['', '0', '0.00', '-1.2', '1.1234567', '1000001', 'abc']) {
+    assert.equal(parseExchangeRate(bad).ok, false, `expected "${bad}" to be rejected`);
+  }
+
+  // $50.00 * 7.25 = ¥362.50
+  assert.deepEqual(convertCentsWithRate(5_000, 7_250_000), { ok: true, cents: 36_250 });
+  // JP¥5,000 * 0.048 = ¥240.00
+  assert.deepEqual(convertCentsWithRate(500_000, 48_000), { ok: true, cents: 24_000 });
+  // Half-up rounding: $1.00 * 7.255 = ¥7.255 -> ¥7.26
+  assert.deepEqual(convertCentsWithRate(100, 7_255_000), { ok: true, cents: 726 });
+
+  assert.equal(getSuggestedExchangeRate('CNY', 'CNY'), '1');
+  assert.equal(parseExchangeRate(getSuggestedExchangeRate('USD', 'CNY')).ok, true);
+  assert.equal(parseExchangeRate(getSuggestedExchangeRate('JPY', 'USD')).ok, true);
 });

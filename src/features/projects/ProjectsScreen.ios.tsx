@@ -33,6 +33,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { type LedgerStore } from '../../db/ledger-store';
+import { type CurrencyCode, DEFAULT_CURRENCY } from '../../ledger/currencies';
 import { type ProjectSummary } from '../../ledger/types';
 import { ProjectProgressRow } from '../shared/LedgerRows.ios';
 import {
@@ -44,11 +45,17 @@ import {
 
 type ProjectsScreenProps = {
   store: LedgerStore;
+  currency?: CurrencyCode;
   actions: LedgerUiActions;
   onPreloadProjects?: (projects: ProjectSummary[]) => void;
 };
 
-export function ProjectsScreen({ store, actions, onPreloadProjects }: ProjectsScreenProps) {
+export function ProjectsScreen({
+  store,
+  currency = DEFAULT_CURRENCY,
+  actions,
+  onPreloadProjects,
+}: ProjectsScreenProps) {
   const revision = useStoreRevision(store);
   const searchState = useNativeState('');
   const [searchText, setSearchText] = useState('');
@@ -218,7 +225,7 @@ export function ProjectsScreen({ store, actions, onPreloadProjects }: ProjectsSc
                   <ContextMenu>
                     <ContextMenu.Trigger>
                       <NavigationLink value={projectRoute(project.id)}>
-                        <ProjectProgressRow project={project} />
+                        <ProjectProgressRow project={project} currency={currency} />
                       </NavigationLink>
                     </ContextMenu.Trigger>
                     <ContextMenu.Items>

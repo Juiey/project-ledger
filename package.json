@@ -30,7 +30,7 @@
   "scripts": {
     "start": "expo start --go --lan",
     "typecheck": "tsc --noEmit",
-    "test": "tsc --ignoreConfig --ignoreDeprecations 6.0 --outDir .expo/test-dist --rootDir . --module commonjs --target es2022 --strict --skipLibCheck src/ledger/types.ts src/ledger/money.ts src/ledger/dates.ts src/ledger/rules.ts src/db/sqlite.ts src/db/migrate.ts src/db/queries.ts src/db/ledger-store.ts src/backup/validate.ts && node --test tests/money.test.mjs tests/migration.test.mjs tests/ledger.test.mjs tests/restore.test.mjs",
+    "test": "tsc --ignoreConfig --ignoreDeprecations 6.0 --outDir .expo/test-dist --rootDir . --module commonjs --target es2022 --strict --skipLibCheck src/ledger/currencies.ts src/ledger/types.ts src/ledger/money.ts src/ledger/dates.ts src/ledger/rules.ts src/db/sqlite.ts src/db/migrate.ts src/db/queries.ts src/db/ledger-store.ts src/backup/validate.ts && node --test tests/money.test.mjs tests/migration.test.mjs tests/ledger.test.mjs tests/restore.test.mjs",
     "android": "expo start --android",
     "ios": "expo start --ios",
     "web": "expo start --web"

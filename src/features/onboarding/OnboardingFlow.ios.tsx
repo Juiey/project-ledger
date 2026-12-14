@@ -9,6 +9,7 @@ import {
   Image,
   LabeledContent,
   NavigationStack,
+  Picker,
   Section,
   Text,
   TextField,
@@ -28,15 +29,25 @@ import {
   navigationBarTitleDisplayMode,
   navigationTitle,
   padding,
+  pickerStyle,
   presentationDetents,
   presentationDragIndicator,
   submitLabel,
+  tag,
 } from '@expo/ui/swift-ui/modifiers';
 import { useCallback, useMemo, useState } from 'react';
 
 import { pickAndValidateBackupFile, restoreBackupWithSnapshot } from '../../backup/backup';
 import { type LedgerStore } from '../../db/ledger-store';
 import { generateDraftId } from '../../db/runtime';
+import {
+  CURRENCIES,
+  type CurrencyCode,
+  DEFAULT_CURRENCY,
+  formatCurrencyPickerLabel,
+  formatCurrencyShortLabel,
+  isSupportedCurrency,
+} from '../../ledger/currencies';
 import {
   dateStringToEndOfDay,
   dateStringToLocalDate,
@@ -66,6 +77,7 @@ export function OnboardingFlow({ store, onComplete }: OnboardingFlowProps) {
   // Step 1: opening funds
   const openingAmountState = useNativeState('');
   const [openingRaw, setOpeningRaw] = useState('');
+  const [currency, setCurrency] = useState<CurrencyCode>(DEFAULT_CURRENCY);
   const [openedOn, setOpenedOn] = useState(todayStr);
   const selectedOpenedDate = useMemo(() => dateStringToLocalDate(openedOn), [openedOn]);
   const [openingError, setOpeningError] = useState<string | null>(null);
@@ -88,22 +100,27 @@ export function OnboardingFlow({ store, onComplete }: OnboardingFlowProps) {
   const [restoring, setRestoring] = useState(false);
   const [alertMessage, setAlertMessage] = useState<string | null>(null);
 
+  const activeCurrency = createdLedger?.currency ?? currency;
+
   const parsedOpening = useMemo(
-    () => (openingRaw.trim().length > 0 ? parseMoneyToCents(openingRaw, { allowZero: true }) : null),
-    [openingRaw],
+    () =>
+      openingRaw.trim().length > 0
+        ? parseMoneyToCents(openingRaw, { allowZero: true, currency })
+        : null,
+    [currency, openingRaw],
   );
 
   const parsedBudget = useMemo(
     () =>
       projectBudgetRaw.trim().length > 0
-        ? parseMoneyToCents(projectBudgetRaw, { allowZero: false })
+        ? parseMoneyToCents(projectBudgetRaw, { allowZero: false, currency: activeCurrency })
         : null,
-    [projectBudgetRaw],
+    [activeCurrency, projectBudgetRaw],
   );
 
   const handleSaveOpening = useCallback(async () => {
     if (submittingOpening) return;
-    const parsed = parseMoneyToCents(openingRaw, { allowZero: true });
+    const parsed = parseMoneyToCents(openingRaw, { allowZero: true, currency });
     if (!parsed.ok) {
       setOpeningError(parsed.error);
       return;
@@ -115,6 +132,7 @@ export function OnboardingFlow({ store, onComplete }: OnboardingFlowProps) {
       const ledger = await store.initializeLedger({
         openingCents: parsed.cents,
         openedOn,
+        currency,
       });
       setCreatedLedger(ledger);
       setStep('firstProject');
@@ -123,7 +141,7 @@ export function OnboardingFlow({ store, onComplete }: OnboardingFlowProps) {
     } finally {
       setSubmittingOpening(false);
     }
-  }, [openedOn, openingRaw, store, submittingOpening]);
+  }, [currency, openedOn, openingRaw, store, submittingOpening]);
 
   const handleCreateFirstProject = useCallback(async () => {
     if (submittingProject) return;
@@ -132,7 +150,10 @@ export function OnboardingFlow({ store, onComplete }: OnboardingFlowProps) {
       setProjectError('请填写项目名称');
       return;
     }
-    const parsed = parseMoneyToCents(projectBudgetRaw, { allowZero: false });
+    const parsed = parseMoneyToCents(projectBudgetRaw, {
+      allowZero: false,
+      currency: activeCurrency,
+    });
     if (!parsed.ok) {
       setProjectError(parsed.error);
       return;
@@ -152,7 +173,7 @@ export function OnboardingFlow({ store, onComplete }: OnboardingFlowProps) {
     } finally {
       setSubmittingProject(false);
     }
-  }, [onComplete, projectBudgetRaw, projectDraftId, projectName, store, submittingProject]);
+  }, [activeCurrency, onComplete, projectBudgetRaw, projectDraftId, projectName, store, submittingProject]);
 
   const handlePickBackup = useCallback(async () => {
     try {
@@ -191,9 +212,26 @@ export function OnboardingFlow({ store, onComplete }: OnboardingFlowProps) {
             title="开始时手里有多少钱？"
             footer={
               <Text>
-                只填开始记账前现在可用的钱（人民币），允许输入 0。以后到账的钱请记作收入。首次保存成功后才会进入账本。
+                只填开始记账前现在可用的钱，默认人民币（可换主币种），允许输入 0。以后到账的钱请记作收入；单笔记账也支持选择外币并按汇率折算入账。
               </Text>
             }>
+            <Picker
+              label="记账主币种"
+              selection={currency}
+              onSelectionChange={val => {
+                if (isSupportedCurrency(val)) {
+                  setCurrency(val);
+                  if (openingError) setOpeningError(null);
+                }
+              }}
+              modifiers={[pickerStyle('menu')]}>
+              {CURRENCIES.map(item => (
+                <Text key={item.code} modifiers={[tag(item.code)]}>
+                  {formatCurrencyPickerLabel(item.code)}
+                </Text>
+              ))}
+            </Picker>
+
             <LabeledContent label="初始资金">
               <TextField
                 text={openingAmountState}
@@ -232,7 +270,7 @@ export function OnboardingFlow({ store, onComplete }: OnboardingFlowProps) {
                     font({ textStyle: 'body', weight: 'semibold' }),
                     monospacedDigit(),
                   ]}>
-                  {formatCents(parsedOpening.cents)}
+                  {formatCents(parsedOpening.cents, currency)}
                 </Text>
               </LabeledContent>
             ) : null}
@@ -275,14 +313,15 @@ export function OnboardingFlow({ store, onComplete }: OnboardingFlowProps) {
                   font({ textStyle: 'largeTitle', weight: 'bold' }),
                   monospacedDigit(),
                 ]}>
-                {formatCents(createdLedger?.openingCents ?? 0)}
+                {formatCents(createdLedger?.openingCents ?? 0, activeCurrency)}
               </Text>
               <Text
                 modifiers={[
                   font({ textStyle: 'footnote' }),
                   foregroundStyle({ type: 'hierarchical', style: 'secondary' }),
                 ]}>
-                开户日期 {createdLedger?.openedOn ?? openedOn} · 人民币
+                开户日期 {createdLedger?.openedOn ?? openedOn} ·{' '}
+                {formatCurrencyShortLabel(activeCurrency)}
               </Text>
             </VStack>
           </Section>
@@ -330,7 +369,7 @@ export function OnboardingFlow({ store, onComplete }: OnboardingFlowProps) {
                     font({ textStyle: 'body', weight: 'semibold' }),
                     monospacedDigit(),
                   ]}>
-                  {formatCents(parsedBudget.cents)}
+                  {formatCents(parsedBudget.cents, activeCurrency)}
                 </Text>
               </LabeledContent>
             ) : null}
@@ -403,13 +442,19 @@ export function OnboardingFlow({ store, onComplete }: OnboardingFlowProps) {
                           {pendingBackup.summary.entryCount} 笔
                         </Text>
                       </LabeledContent>
+                      <LabeledContent label="记账币种">
+                        <Text>{formatCurrencyPickerLabel(pendingBackup.summary.currency)}</Text>
+                      </LabeledContent>
                       <LabeledContent label="预计资金余额">
                         <Text
                           modifiers={[
                             font({ textStyle: 'body', weight: 'semibold' }),
                             monospacedDigit(),
                           ]}>
-                          {formatCents(pendingBackup.summary.expectedBalanceCents)}
+                          {formatCents(
+                            pendingBackup.summary.expectedBalanceCents,
+                            pendingBackup.summary.currency,
+                          )}
                         </Text>
                       </LabeledContent>
                     </Section>

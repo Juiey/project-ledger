@@ -38,6 +38,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { type LedgerStore } from '../../db/ledger-store';
+import { type CurrencyCode, DEFAULT_CURRENCY } from '../../ledger/currencies';
 import {
   type DatePreset,
   formatDaySectionHeader,
@@ -67,6 +68,7 @@ const PROJECT_FILTER_NONE = '__none__';
 
 type EntriesScreenProps = {
   store: LedgerStore;
+  currency?: CurrencyCode;
   actions: LedgerUiActions;
   onPreloadEntries?: (entries: EntryListItem[]) => void;
   onPreloadProjects?: (projects: ProjectSummary[]) => void;
@@ -87,6 +89,7 @@ function groupByDate(items: EntryListItem[]): Array<{ date: string; entries: Ent
 
 export function EntriesScreen({
   store,
+  currency = DEFAULT_CURRENCY,
   actions,
   onPreloadEntries,
   onPreloadProjects,
@@ -387,27 +390,27 @@ export function EntriesScreen({
                     result.filteredNetCashDeltaCents > 0 ? 'green' : 'primary',
                   ),
                 ]}>
-                {formatCashDelta(result.filteredNetCashDeltaCents)}
+                {formatCashDelta(result.filteredNetCashDeltaCents, currency)}
               </Text>
             </LabeledContent>
             {result.filteredExpenseCents > 0 ? (
               <LabeledContent label="筛选支出">
                 <Text modifiers={[monospacedDigit()]}>
-                  −{formatCents(result.filteredExpenseCents)}
+                  −{formatCents(result.filteredExpenseCents, currency)}
                 </Text>
               </LabeledContent>
             ) : null}
             {result.filteredIncomeCents > 0 ? (
               <LabeledContent label="筛选收入">
                 <Text modifiers={[monospacedDigit(), foregroundStyle('green')]}>
-                  +{formatCents(result.filteredIncomeCents)}
+                  +{formatCents(result.filteredIncomeCents, currency)}
                 </Text>
               </LabeledContent>
             ) : null}
             {result.filteredRefundCents > 0 ? (
               <LabeledContent label="筛选退款">
                 <Text modifiers={[monospacedDigit(), foregroundStyle('green')]}>
-                  +{formatCents(result.filteredRefundCents)}
+                  +{formatCents(result.filteredRefundCents, currency)}
                 </Text>
               </LabeledContent>
             ) : null}
@@ -458,7 +461,7 @@ export function EntriesScreen({
               }>
               {group.entries.map(entry => (
                 <NavigationLink key={entry.id} value={entryRoute(entry.id)}>
-                  <EntryRow entry={entry} todayStr={todayStr} />
+                  <EntryRow entry={entry} currency={currency} todayStr={todayStr} />
                 </NavigationLink>
               ))}
             </Section>

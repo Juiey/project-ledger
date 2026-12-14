@@ -28,6 +28,7 @@ import { isGlassEffectAPIAvailable, isLiquidGlassAvailable } from 'expo-glass-ef
 
 const supportsLiquidGlass = isGlassEffectAPIAvailable() && isLiquidGlassAvailable();
 
+import { type CurrencyCode, DEFAULT_CURRENCY } from '../../ledger/currencies';
 import { formatChineseDate } from '../../ledger/dates';
 import {
   formatCents,
@@ -42,7 +43,13 @@ import {
 } from '../../ledger/types';
 import { useIsLargeText } from './useLedgerData';
 
-export function ProjectProgressRow({ project }: { project: ProjectSummary }) {
+export function ProjectProgressRow({
+  project,
+  currency = DEFAULT_CURRENCY,
+}: {
+  project: ProjectSummary;
+  currency?: CurrencyCode;
+}) {
   const isLargeText = useIsLargeText();
   const isOverBudget = project.overBudgetCents > 0;
   const isNearLimit = !isOverBudget && project.usagePercent >= 85;
@@ -56,16 +63,16 @@ export function ProjectProgressRow({ project }: { project: ProjectSummary }) {
         ? 'orange'
         : 'blue';
 
-  const statusText = formatBudgetStatusText(project);
-  const ratioText = `${formatCents(project.costCents)} / ${formatCents(project.budgetCents)}`;
+  const statusText = formatBudgetStatusText(project, currency);
+  const ratioText = `${formatCents(project.costCents, currency)} / ${formatCents(project.budgetCents, currency)}`;
 
   const voiceOverSummary = [
     project.name,
     isArchived ? '已归档' : '进行中',
     isOverBudget
-      ? `超出预算 ${formatCents(project.overBudgetCents)}，已用 ${project.usagePercent}%`
-      : `预算剩余 ${formatCents(project.remainingCents)}，已用 ${project.usagePercent}%`,
-    `净成本 ${formatCents(project.costCents)}，预算 ${formatCents(project.budgetCents)}`,
+      ? `超出预算 ${formatCents(project.overBudgetCents, currency)}，已用 ${project.usagePercent}%`
+      : `预算剩余 ${formatCents(project.remainingCents, currency)}，已用 ${project.usagePercent}%`,
+    `净成本 ${formatCents(project.costCents, currency)}，预算 ${formatCents(project.budgetCents, currency)}`,
   ].join('，');
 
   return (
@@ -180,11 +187,13 @@ export function ProjectProgressRow({ project }: { project: ProjectSummary }) {
 
 export function EntryRow({
   entry,
+  currency = DEFAULT_CURRENCY,
   mode = 'timeline',
   todayStr,
   hideProjectName = false,
 }: {
   entry: EntryListItem;
+  currency?: CurrencyCode;
   mode?: 'timeline' | 'purchase';
   todayStr?: string;
   hideProjectName?: boolean;
@@ -195,8 +204,8 @@ export function EntryRow({
 
   const primaryAmount =
     mode === 'purchase'
-      ? formatCents(entry.netCostCents)
-      : formatEntryAmount(entry.amountCents, entry.kind);
+      ? formatCents(entry.netCostCents, currency)
+      : formatEntryAmount(entry.amountCents, entry.kind, currency);
 
   const amountStyle =
     mode === 'purchase'
@@ -216,15 +225,32 @@ export function EntryRow({
           : entry.effectiveProjectName
         : '非项目';
 
+  const foreignTag =
+    entry.originalCurrency && entry.originalAmountCents !== null
+      ? `原币 ${formatCents(entry.originalAmountCents, entry.originalCurrency)}`
+      : null;
+
+  const refundSecondaryLine =
+    entry.kind === 'expense' && entry.refundedCents > 0
+      ? mode === 'purchase'
+        ? `实付 ${formatCents(entry.amountCents, currency)} · 已退 ${formatCents(entry.refundedCents, currency)}`
+        : entry.isFullyRefunded
+          ? '已全退'
+          : `净成本 ${formatCents(entry.netCostCents, currency)}`
+      : null;
+
   const subtitleParts: string[] = [];
   if (mode === 'purchase') {
     subtitleParts.push(formatChineseDate(entry.occurredOn, todayStr));
     if (entry.quantity > 1) {
-      const avg = formatUnitPrice(entry.amountCents, entry.quantity);
+      const avg = formatUnitPrice(entry.amountCents, entry.quantity, currency);
       subtitleParts.push(avg ? `${entry.quantity} 件 · ${avg}` : `${entry.quantity} 件`);
     }
     if (entry.merchant) {
       subtitleParts.push(entry.merchant);
+    }
+    if (foreignTag && refundSecondaryLine) {
+      subtitleParts.push(foreignTag);
     }
   } else {
     subtitleParts.push(kindText);
@@ -236,24 +262,21 @@ export function EntryRow({
     } else if (entry.merchant) {
       subtitleParts.push(entry.merchant);
     }
+    if (foreignTag && refundSecondaryLine) {
+      subtitleParts.push(foreignTag);
+    }
     subtitleParts.push(formatChineseDate(entry.occurredOn, todayStr));
   }
 
-  const secondaryAmountLine =
-    entry.kind === 'expense' && entry.refundedCents > 0
-      ? mode === 'purchase'
-        ? `实付 ${formatCents(entry.amountCents)} · 已退 ${formatCents(entry.refundedCents)}`
-        : entry.isFullyRefunded
-          ? '已全退'
-          : `净成本 ${formatCents(entry.netCostCents)}`
-      : null;
+  const secondaryAmountLine = refundSecondaryLine ?? foreignTag;
 
   const voiceOverText = [
     entry.title,
     kindText,
     scopeLabel,
     primaryAmount,
-    entry.isFullyRefunded ? '已全退' : secondaryAmountLine ?? '',
+    foreignTag ?? '',
+    entry.isFullyRefunded ? '已全退' : refundSecondaryLine ?? '',
     formatChineseDate(entry.occurredOn, todayStr),
   ]
     .filter(Boolean)
@@ -344,6 +367,7 @@ export function EntryRow({
 
 export function ImpactSummaryRows({ preview }: { preview: ImpactPreview }) {
   const isNegative = preview.projectedBalanceCents < 0;
+  const currency = preview.currency;
 
   return (
     <>
@@ -355,7 +379,7 @@ export function ImpactSummaryRows({ preview }: { preview: ImpactPreview }) {
               monospacedDigit(),
               foregroundStyle(isNegative ? 'red' : 'primary'),
             ]}>
-            {formatCents(preview.projectedBalanceCents)}
+            {formatCents(preview.projectedBalanceCents, currency)}
           </Text>
           {isNegative ? (
             <Text
@@ -364,7 +388,7 @@ export function ImpactSummaryRows({ preview }: { preview: ImpactPreview }) {
                 monospacedDigit(),
                 foregroundStyle('red'),
               ]}>
-              资金缺口 {formatCents(preview.cashShortfallCents)}
+              资金缺口 {formatCents(preview.cashShortfallCents, currency)}
             </Text>
           ) : null}
         </VStack>
@@ -382,8 +406,8 @@ export function ImpactSummaryRows({ preview }: { preview: ImpactPreview }) {
                   foregroundStyle(over ? 'red' : 'primary'),
                 ]}>
                 {over
-                  ? `超出 ${formatCents(proj.overBudgetCents)}`
-                  : formatCents(proj.projectedRemainingCents)}
+                  ? `超出 ${formatCents(proj.overBudgetCents, currency)}`
+                  : formatCents(proj.projectedRemainingCents, currency)}
               </Text>
               <Text
                 modifiers={[
