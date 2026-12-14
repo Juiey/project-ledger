@@ -7,6 +7,13 @@ on:
       - main
       - master
 
+permissions:
+  contents: write
+
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-ios-ipa:
     name: Build Unsigned Release IPA (iOS)
@@ -94,3 +101,36 @@ jobs:
           name: ProjectLedger-unsigned-ipa
           path: build/ProjectLedger-unsigned.ipa
           retention-days: 30
+
+      - name: Publish GitHub Release with .ipa
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          APP_VERSION=$(node -p "require('./app.json').expo.version || '1.0.0'")
+          SHORT_SHA="${GITHUB_SHA::7}"
+          TAG="v${APP_VERSION}-b${GITHUB_RUN_NUMBER}"
+          ASSET_NAME="ProjectLedger-${TAG}.ipa"
+          ASSET_PATH="build/${ASSET_NAME}"
+          cp build/ProjectLedger-unsigned.ipa "$ASSET_PATH"
+          COMMIT_MSG=$(git log -1 --pretty=%s)
+
+          printf '%s\n' \
+            "### 项目账本 iOS 安装包（未签名 Release）" \
+            "" \
+            "- **版本**：v${APP_VERSION}（Build #${GITHUB_RUN_NUMBER}）" \
+            "- **提交**：\`${SHORT_SHA}\` — ${COMMIT_MSG}" \
+            "- **安装包**：点击下方 **Assets** 中的 \`${ASSET_NAME}\` 直接下载" \
+            "" \
+            "> 此 \`.ipa\` 为未签名版本，下载后可通过 **SideStore / AltStore / Sideloadly / 爱思助手** 等工具签名安装到 iPhone。" \
+            > build/release-notes.md
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$ASSET_PATH" --clobber
+          else
+            gh release create "$TAG" "$ASSET_PATH" \
+              --target "$GITHUB_SHA" \
+              --title "项目账本 v${APP_VERSION} (Build #${GITHUB_RUN_NUMBER})" \
+              --notes-file build/release-notes.md \
+              --latest
+          fi
