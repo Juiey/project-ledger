@@ -1,5 +1,10 @@
 import { type CurrencyCode, DEFAULT_CURRENCY, isSupportedCurrency } from './currencies';
-import { compareDateStrings, isValidDateString } from './dates';
+import {
+  compareDateStrings,
+  daysSinceTimestamp,
+  formatRelativeBackupTime,
+  isValidDateString,
+} from './dates';
 import {
   assertValidCents,
   computeUsagePercent,
@@ -7,7 +12,12 @@ import {
   parseExchangeRate,
 } from './money';
 import {
+  type BackupMeta,
+  type BackupReminderStatus,
   type EntryKind,
+  type ExpenseBreakdownSlice,
+  type ExpenseChartSlice,
+  type ExpenseSliceColorToken,
   type ForeignCurrencyFields,
   type ImpactPreview,
   type ImpactWarning,
@@ -290,4 +300,207 @@ export function assertLedgerAccountingIdentity(stats: {
       `账本余额校验不一致：余额 ${stats.balanceCents}，收付法 ${byCashFlow}，归属法 ${byAllocation}`,
     );
   }
+}
+
+const PROJECT_SLICE_COLORS: readonly ExpenseSliceColorToken[] = [
+  'blue',
+  'teal',
+  'orange',
+  'indigo',
+  'pink',
+  'green',
+];
+
+/**
+ * Prepares positive expense breakdown slices for donut rendering:
+ * - Shows up to 6 slices directly (no redundant "其余 1 项" bucket)
+ * - When more than 6 buckets exist, keeps the top 5 and merges the rest into "其余 N 项"
+ * - Assigns deterministic semantic color tokens ('purple' for non-project, 'gray' for grouped others)
+ */
+export function buildExpenseChartSlices(slices: ExpenseBreakdownSlice[]): ExpenseChartSlice[] {
+  const positive = slices.filter(s => s.netExpenseCents > 0);
+  if (positive.length === 0) {
+    return [];
+  }
+
+  const totalCents = positive.reduce((sum, s) => sum + s.netExpenseCents, 0);
+  const shouldGroup = positive.length > 6;
+  const primary = shouldGroup ? positive.slice(0, 5) : positive;
+  const rest = shouldGroup ? positive.slice(5) : [];
+
+  let projectColorIdx = 0;
+  const chartSlices: ExpenseChartSlice[] = primary.map(slice => {
+    const isNonProject = slice.projectId === null;
+    const colorToken: ExpenseSliceColorToken = isNonProject
+      ? 'purple'
+      : PROJECT_SLICE_COLORS[projectColorIdx++ % PROJECT_SLICE_COLORS.length];
+    return {
+      key: slice.projectId ?? '__non_project__',
+      projectId: slice.projectId,
+      isOther: false,
+      otherCount: 0,
+      name: slice.name,
+      isArchived: slice.isArchived,
+      netExpenseCents: slice.netExpenseCents,
+      expenseCount: slice.expenseCount,
+      sharePercent: totalCents > 0 ? Math.round((slice.netExpenseCents / totalCents) * 100) : 0,
+      colorToken,
+    };
+  });
+
+  if (rest.length > 0) {
+    const otherCents = rest.reduce((sum, s) => sum + s.netExpenseCents, 0);
+    const otherExpenseCount = rest.reduce((sum, s) => sum + s.expenseCount, 0);
+    chartSlices.push({
+      key: '__other__',
+      projectId: null,
+      isOther: true,
+      otherCount: rest.length,
+      name: `其余 ${rest.length} 项`,
+      isArchived: false,
+      netExpenseCents: otherCents,
+      expenseCount: otherExpenseCount,
+      sharePercent: totalCents > 0 ? Math.round((otherCents / totalCents) * 100) : 0,
+      colorToken: 'gray',
+    });
+  }
+
+  return chartSlices;
+}
+
+export function formatSliceSharePercent(sharePercent: number, netExpenseCents: number): string {
+  if (netExpenseCents <= 0) return '0%';
+  if (sharePercent <= 0) return '<1%';
+  return `${sharePercent}%`;
+}
+
+/**
+ * Builds the top-level 2-slice comparison ("项目支出" vs "非项目支出") for donut charts.
+ * Ensures percentages sum to 100% cleanly when both buckets are positive.
+ */
+export function buildScopeComparisonSlices(params: {
+  projectsNetExpenseCents: number;
+  projectsExpenseCount: number;
+  nonProjectNetExpenseCents: number;
+  nonProjectExpenseCount: number;
+}): ExpenseChartSlice[] {
+  const projCents = Math.max(0, params.projectsNetExpenseCents);
+  const nonProjCents = Math.max(0, params.nonProjectNetExpenseCents);
+  const total = projCents + nonProjCents;
+  if (total <= 0) return [];
+
+  const slices: ExpenseChartSlice[] = [];
+  if (projCents > 0 && nonProjCents > 0) {
+    const projShare = Math.round((projCents / total) * 100);
+    const nonProjShare = Math.max(0, 100 - projShare);
+    slices.push({
+      key: '__scope_projects__',
+      projectId: null,
+      isOther: false,
+      otherCount: 0,
+      name: '项目支出',
+      isArchived: false,
+      netExpenseCents: projCents,
+      expenseCount: params.projectsExpenseCount,
+      sharePercent: projShare,
+      colorToken: 'blue',
+    });
+    slices.push({
+      key: '__scope_non_project__',
+      projectId: null,
+      isOther: false,
+      otherCount: 0,
+      name: '非项目支出',
+      isArchived: false,
+      netExpenseCents: nonProjCents,
+      expenseCount: params.nonProjectExpenseCount,
+      sharePercent: nonProjShare,
+      colorToken: 'purple',
+    });
+  } else if (projCents > 0) {
+    slices.push({
+      key: '__scope_projects__',
+      projectId: null,
+      isOther: false,
+      otherCount: 0,
+      name: '项目支出',
+      isArchived: false,
+      netExpenseCents: projCents,
+      expenseCount: params.projectsExpenseCount,
+      sharePercent: 100,
+      colorToken: 'blue',
+    });
+  } else {
+    slices.push({
+      key: '__scope_non_project__',
+      projectId: null,
+      isOther: false,
+      otherCount: 0,
+      name: '非项目支出',
+      isArchived: false,
+      netExpenseCents: nonProjCents,
+      expenseCount: params.nonProjectExpenseCount,
+      sharePercent: 100,
+      colorToken: 'purple',
+    });
+  }
+
+  return slices;
+}
+
+export function evaluateBackupReminder(
+  meta: BackupMeta | null,
+  currentEntryCount: number,
+  nowMs: number = Date.now(),
+): BackupReminderStatus {
+  if (currentEntryCount <= 0) {
+    return {
+      shouldRemind: false,
+      statusText: meta ? formatRelativeBackupTime(meta.lastExportedAt, nowMs) : '暂无流水',
+      detailText: '导出后会打开系统分享面板，请选择“存储到文件”保存到 iCloud 云盘或安全位置。',
+      daysSinceLastExport: meta ? daysSinceTimestamp(meta.lastExportedAt, nowMs) : null,
+      newEntriesSinceLastExport: 0,
+    };
+  }
+
+  if (!meta) {
+    const shouldRemind = currentEntryCount >= 3;
+    return {
+      shouldRemind,
+      statusText: '尚未备份',
+      detailText: shouldRemind
+        ? `当前已有 ${currentEntryCount} 笔流水且尚未导出备份，建议导出一份到 iCloud 云盘，防止重装或换机丢失数据。`
+        : '导出后会打开系统分享面板，请选择“存储到文件”保存到 iCloud 云盘。恢复备份前会自动留存一份旧账本地快照。',
+      daysSinceLastExport: null,
+      newEntriesSinceLastExport: currentEntryCount,
+    };
+  }
+
+  const days = daysSinceTimestamp(meta.lastExportedAt, nowMs);
+  const newEntries = Math.max(0, currentEntryCount - meta.lastExportedEntryCount);
+  const timeText = formatRelativeBackupTime(meta.lastExportedAt, nowMs);
+  const overdueDays = Number.isFinite(days) && days >= 7;
+  const manyNewEntries = newEntries >= 15;
+  const shouldRemind = overdueDays || manyNewEntries;
+
+  let detailText: string;
+  if (overdueDays && newEntries > 0) {
+    detailText = `距上次导出已过 ${days} 天，且新增了 ${newEntries} 笔流水，建议顺手导出一份存到 iCloud 云盘。`;
+  } else if (overdueDays) {
+    detailText = `距上次导出已过 ${days} 天，建议定期导出一份到 iCloud 云盘备用。`;
+  } else if (manyNewEntries) {
+    detailText = `上次备份后新增了 ${newEntries} 笔流水，建议再导出一份最新备份存到 iCloud 云盘。`;
+  } else if (newEntries > 0) {
+    detailText = `上次备份后新增 ${newEntries} 笔流水。导出时请在分享面板点“存储到文件”确认保存。`;
+  } else {
+    detailText = '已为最新记录导出过备份。恢复备份前会自动留存一份旧账本地快照。';
+  }
+
+  return {
+    shouldRemind,
+    statusText: newEntries > 0 ? `${timeText} · 新增 ${newEntries} 笔` : timeText,
+    detailText,
+    daysSinceLastExport: Number.isFinite(days) ? days : null,
+    newEntriesSinceLastExport: newEntries,
+  };
 }

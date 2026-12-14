@@ -1,6 +1,6 @@
 import { validateBackupDocument } from '../backup/validate';
 import { type CurrencyCode, DEFAULT_CURRENCY } from '../ledger/currencies';
-import { compareDateStrings, getTodayDateString } from '../ledger/dates';
+import { compareDateStrings, type DatePreset, getTodayDateString } from '../ledger/dates';
 import { assertValidCents, formatCents } from '../ledger/money';
 import {
   buildImpactPreview,
@@ -21,6 +21,7 @@ import {
   type EntryKind,
   type EntryListItem,
   type EntryPageCursor,
+  type ExpenseAnalytics,
   type FilteredEntriesResult,
   type ForeignCurrencyFields,
   type ImpactPreview,
@@ -41,6 +42,7 @@ import {
   getEarliestEntryDate,
   getEntryDetail,
   getEntryListItem,
+  getExpenseAnalytics,
   getLedgerConfig,
   getLedgerOverview,
   getProjectSummary,
@@ -215,6 +217,10 @@ export class LedgerStore {
 
   async getEarliestEntryDate(): Promise<string | null> {
     return this.enqueue(() => getEarliestEntryDate(this.conn));
+  }
+
+  async getExpenseAnalytics(period: DatePreset = 'thisMonth'): Promise<ExpenseAnalytics | null> {
+    return this.enqueue(() => getExpenseAnalytics(this.conn, period, this.getToday()));
   }
 
   async exportBackupDocument(): Promise<BackupDocumentV2> {

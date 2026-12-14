@@ -155,17 +155,11 @@ export function ProjectSheetContent({
 
   return (
     <NavigationStack>
-      <ConfirmationDialog
-        title="放弃未保存的更改？"
-        titleVisibility="visible"
-        isPresented={discardOpen}
-        onIsPresentedChange={setDiscardOpen}>
-        <ConfirmationDialog.Trigger>
-          <Toolbar
-            modifiers={[
-              navigationTitle(mode.type === 'create' ? '新建项目' : '调整预算与名称'),
-              navigationBarTitleDisplayMode('inline'),
-            ]}>
+      <Toolbar
+        modifiers={[
+          navigationTitle(mode.type === 'create' ? '新建项目' : '调整预算与名称'),
+          navigationBarTitleDisplayMode('inline'),
+        ]}>
             <Form>
               <Section
                 footer={
@@ -238,12 +232,24 @@ export function ProjectSheetContent({
 
             <Toolbar.Content>
               <ToolbarItem placement="topBarLeading">
-                <Button
-                  label="取消"
-                  role="cancel"
-                  onPress={handleCancel}
-                  modifiers={[disabled(submitting)]}
-                />
+                <ConfirmationDialog
+                  title="放弃未保存的更改？"
+                  titleVisibility="visible"
+                  isPresented={discardOpen}
+                  onIsPresentedChange={setDiscardOpen}>
+                  <ConfirmationDialog.Trigger>
+                    <Button
+                      label="取消"
+                      role="cancel"
+                      onPress={handleCancel}
+                      modifiers={[disabled(submitting)]}
+                    />
+                  </ConfirmationDialog.Trigger>
+                  <ConfirmationDialog.Actions>
+                    <Button label="放弃更改" role="destructive" onPress={onClose} />
+                    <Button label="继续编辑" role="cancel" onPress={() => setDiscardOpen(false)} />
+                  </ConfirmationDialog.Actions>
+                </ConfirmationDialog>
               </ToolbarItem>
               <ToolbarItem placement="confirmationAction">
                 <Button
@@ -253,13 +259,7 @@ export function ProjectSheetContent({
                 />
               </ToolbarItem>
             </Toolbar.Content>
-          </Toolbar>
-        </ConfirmationDialog.Trigger>
-        <ConfirmationDialog.Actions>
-          <Button label="放弃更改" role="destructive" onPress={onClose} />
-          <Button label="继续编辑" role="cancel" onPress={() => setDiscardOpen(false)} />
-        </ConfirmationDialog.Actions>
-      </ConfirmationDialog>
+      </Toolbar>
     </NavigationStack>
   );
 }
@@ -368,17 +368,11 @@ export function OpeningBalanceSheetContent({
 
   return (
     <NavigationStack>
-      <ConfirmationDialog
-        title="放弃未保存的更改？"
-        titleVisibility="visible"
-        isPresented={discardOpen}
-        onIsPresentedChange={setDiscardOpen}>
-        <ConfirmationDialog.Trigger>
-          <Toolbar
-            modifiers={[
-              navigationTitle('账本基础设置'),
-              navigationBarTitleDisplayMode('inline'),
-            ]}>
+      <Toolbar
+        modifiers={[
+          navigationTitle('账本基础设置'),
+          navigationBarTitleDisplayMode('inline'),
+        ]}>
             <Form>
               <Section
                 footer={
@@ -451,12 +445,24 @@ export function OpeningBalanceSheetContent({
 
             <Toolbar.Content>
               <ToolbarItem placement="topBarLeading">
-                <Button
-                  label="取消"
-                  role="cancel"
-                  onPress={() => (isDirty ? setDiscardOpen(true) : onClose())}
-                  modifiers={[disabled(submitting)]}
-                />
+                <ConfirmationDialog
+                  title="放弃未保存的更改？"
+                  titleVisibility="visible"
+                  isPresented={discardOpen}
+                  onIsPresentedChange={setDiscardOpen}>
+                  <ConfirmationDialog.Trigger>
+                    <Button
+                      label="取消"
+                      role="cancel"
+                      onPress={() => (isDirty ? setDiscardOpen(true) : onClose())}
+                      modifiers={[disabled(submitting)]}
+                    />
+                  </ConfirmationDialog.Trigger>
+                  <ConfirmationDialog.Actions>
+                    <Button label="放弃更改" role="destructive" onPress={onClose} />
+                    <Button label="继续编辑" role="cancel" onPress={() => setDiscardOpen(false)} />
+                  </ConfirmationDialog.Actions>
+                </ConfirmationDialog>
               </ToolbarItem>
               <ToolbarItem placement="confirmationAction">
                 <Button
@@ -466,13 +472,7 @@ export function OpeningBalanceSheetContent({
                 />
               </ToolbarItem>
             </Toolbar.Content>
-          </Toolbar>
-        </ConfirmationDialog.Trigger>
-        <ConfirmationDialog.Actions>
-          <Button label="放弃更改" role="destructive" onPress={onClose} />
-          <Button label="继续编辑" role="cancel" onPress={() => setDiscardOpen(false)} />
-        </ConfirmationDialog.Actions>
-      </ConfirmationDialog>
+      </Toolbar>
     </NavigationStack>
   );
 }

@@ -41,6 +41,7 @@ import {
   type ImpactPreview,
   type ProjectSummary,
 } from '../../ledger/types';
+import { NON_PROJECT_SCOPE_COLOR, PROJECT_SCOPE_COLOR } from '../stats/chartColors.ios';
 import { useIsLargeText } from './useLedgerData';
 
 export function ProjectProgressRow({
@@ -78,9 +79,9 @@ export function ProjectProgressRow({
   return (
     <VStack
       alignment="leading"
-      spacing={6}
+      spacing={8}
       modifiers={[
-        padding({ vertical: 4 }),
+        padding({ vertical: 5 }),
         accessibilityElement('ignore'),
         accessibilityLabel(voiceOverSummary),
       ]}>
@@ -239,6 +240,10 @@ export function EntryRow({
           : `净成本 ${formatCents(entry.netCostCents, currency)}`
       : null;
 
+  const showScopeBadge = mode === 'timeline' && (!hideProjectName || entry.kind === 'income');
+  const isProjectEntry = entry.kind !== 'income' && entry.effectiveProjectId !== null;
+  const isNonProjectEntry = entry.kind !== 'income' && entry.effectiveProjectId === null;
+
   const subtitleParts: string[] = [];
   if (mode === 'purchase') {
     subtitleParts.push(formatChineseDate(entry.occurredOn, todayStr));
@@ -254,9 +259,6 @@ export function EntryRow({
     }
   } else {
     subtitleParts.push(kindText);
-    if (!hideProjectName || entry.kind === 'income') {
-      subtitleParts.push(scopeLabel);
-    }
     if (entry.kind === 'refund' && entry.originalTitle) {
       subtitleParts.push(`原单：${entry.originalTitle}`);
     } else if (entry.merchant) {
@@ -269,6 +271,44 @@ export function EntryRow({
   }
 
   const secondaryAmountLine = refundSecondaryLine ?? foreignTag;
+
+  const subtitleNode = showScopeBadge ? (
+    <HStack spacing={4} alignment="center">
+      {isProjectEntry ? (
+        <Image
+          systemName="folder.fill"
+          modifiers={[font({ textStyle: 'caption2' }), foregroundStyle(PROJECT_SCOPE_COLOR)]}
+        />
+      ) : isNonProjectEntry ? (
+        <Image
+          systemName="circle.fill"
+          modifiers={[font({ textStyle: 'caption2' }), foregroundStyle(NON_PROJECT_SCOPE_COLOR)]}
+        />
+      ) : (
+        <Image
+          systemName="arrow.down.circle.fill"
+          modifiers={[font({ textStyle: 'caption2' }), foregroundStyle('green')]}
+        />
+      )}
+      <Text
+        modifiers={[
+          font({ textStyle: 'footnote' }),
+          foregroundStyle({ type: 'hierarchical', style: 'secondary' }),
+          lineLimit(2),
+        ]}>
+        {`${scopeLabel} · ${subtitleParts.join(' · ')}`}
+      </Text>
+    </HStack>
+  ) : (
+    <Text
+      modifiers={[
+        font({ textStyle: 'footnote' }),
+        foregroundStyle({ type: 'hierarchical', style: 'secondary' }),
+        lineLimit(2),
+      ]}>
+      {subtitleParts.join(' · ')}
+    </Text>
+  );
 
   const voiceOverText = [
     entry.title,
@@ -335,27 +375,13 @@ export function EntryRow({
         <>
           {titleLine}
           {amountBlock}
-          <Text
-            modifiers={[
-              font({ textStyle: 'footnote' }),
-              foregroundStyle({ type: 'hierarchical', style: 'secondary' }),
-              lineLimit(2),
-            ]}>
-            {subtitleParts.join(' · ')}
-          </Text>
+          {subtitleNode}
         </>
       ) : (
         <HStack alignment="top" spacing={10}>
           <VStack alignment="leading" spacing={3}>
             {titleLine}
-            <Text
-              modifiers={[
-                font({ textStyle: 'footnote' }),
-                foregroundStyle({ type: 'hierarchical', style: 'secondary' }),
-                lineLimit(2),
-              ]}>
-              {subtitleParts.join(' · ')}
-            </Text>
+            {subtitleNode}
           </VStack>
           <Spacer />
           {amountBlock}

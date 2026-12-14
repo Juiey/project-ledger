@@ -3,10 +3,53 @@ import { File, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 
 import { type LedgerStore } from '../db/ledger-store';
-import { LedgerError, type LedgerOverview, type ValidatedBackupSummary } from '../ledger/types';
+import {
+  type BackupMeta,
+  LedgerError,
+  type LedgerOverview,
+  type ValidatedBackupSummary,
+} from '../ledger/types';
 import { MAX_BACKUP_BYTES, parseBackupJson } from './validate';
 
 const SNAPSHOT_FILENAME = 'project-ledger-pre-restore-snapshot.json';
+const BACKUP_META_FILENAME = 'project-ledger-backup-meta.json';
+
+export async function readBackupMeta(): Promise<BackupMeta | null> {
+  try {
+    const file = new File(Paths.document, BACKUP_META_FILENAME);
+    if (!file.exists) return null;
+    const raw = await file.text();
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    const obj = parsed as Record<string, unknown>;
+    if (
+      typeof obj.lastExportedAt !== 'string' ||
+      typeof obj.lastExportedFileName !== 'string' ||
+      typeof obj.lastExportedEntryCount !== 'number' ||
+      typeof obj.lastExportedProjectCount !== 'number'
+    ) {
+      return null;
+    }
+    return {
+      lastExportedAt: obj.lastExportedAt,
+      lastExportedFileName: obj.lastExportedFileName,
+      lastExportedEntryCount: obj.lastExportedEntryCount,
+      lastExportedProjectCount: obj.lastExportedProjectCount,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function saveBackupMeta(meta: BackupMeta): Promise<void> {
+  try {
+    const file = new File(Paths.document, BACKUP_META_FILENAME);
+    file.create({ overwrite: true });
+    await file.write(JSON.stringify(meta));
+  } catch {
+    // Non-fatal: never break export flow if local metadata write fails
+  }
+}
 
 function makeExportFilename(isoTimestamp: string): string {
   const date = new Date(isoTimestamp);
@@ -42,6 +85,13 @@ export async function exportBackupToShareSheet(store: LedgerStore): Promise<Expo
       UTI: 'public.json',
       dialogTitle: '导出项目账本备份',
     });
+    const meta: BackupMeta = {
+      lastExportedAt: doc.exportedAt,
+      lastExportedFileName: fileName,
+      lastExportedEntryCount: doc.entries.length,
+      lastExportedProjectCount: doc.projects.length,
+    };
+    await saveBackupMeta(meta);
     return {
       fileName,
       exportedAt: doc.exportedAt,

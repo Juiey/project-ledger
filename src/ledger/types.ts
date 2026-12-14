@@ -1,4 +1,5 @@
 import { type CurrencyCode } from './currencies';
+import { type DatePreset } from './dates';
 
 export type EntryKind = 'expense' | 'income' | 'refund';
 
@@ -120,9 +121,13 @@ export type ImpactPreview = {
   requiresConfirmation: boolean;
 };
 
+export type EntryScopeFilter = 'all' | 'project' | 'nonProject';
+
 export type EntryFilter = {
   search?: string;
   kind?: EntryKind | 'all';
+  /** High-level scope filter: all entries, project-only entries, or non-project entries */
+  scope?: EntryScopeFilter;
   /** undefined = all entries, null = non-project only, string = specific project */
   projectId?: string | null;
   startDate?: string | null;
@@ -144,6 +149,93 @@ export type FilteredEntriesResult = {
   filteredExpenseCents: number;
   filteredRefundCents: number;
   filteredNetCashDeltaCents: number;
+};
+
+export type ExpenseSliceColorToken =
+  | 'blue'
+  | 'teal'
+  | 'orange'
+  | 'indigo'
+  | 'pink'
+  | 'green'
+  | 'purple'
+  | 'gray';
+
+export type ExpenseBreakdownSlice = {
+  /** Project ID, or null for non-project expenses */
+  projectId: string | null;
+  name: string;
+  isArchived: boolean;
+  netExpenseCents: number;
+  expenseCount: number;
+  /** Rounded integer share (0..100) of positiveSlicesTotalCents */
+  sharePercent: number;
+};
+
+export type ExpenseChartSlice = {
+  key: string;
+  projectId: string | null;
+  isOther: boolean;
+  otherCount: number;
+  name: string;
+  isArchived: boolean;
+  netExpenseCents: number;
+  expenseCount: number;
+  sharePercent: number;
+  colorToken: ExpenseSliceColorToken;
+};
+
+export type MonthlyExpensePoint = {
+  monthKey: string;
+  label: string;
+  netExpenseCents: number;
+  projectNetExpenseCents: number;
+  nonProjectNetExpenseCents: number;
+  expenseCents: number;
+  refundCents: number;
+  incomeCents: number;
+  entryCount: number;
+};
+
+export type ExpenseAnalytics = {
+  currency: CurrencyCode;
+  period: DatePreset;
+  startDate: string | null;
+  endDate: string | null;
+  expenseCents: number;
+  refundCents: number;
+  netExpenseCents: number;
+  incomeCents: number;
+  expenseCount: number;
+  refundCount: number;
+  projectsNetExpenseCents: number;
+  projectsExpenseCount: number;
+  nonProjectNetExpenseCents: number;
+  nonProjectExpenseCount: number;
+  topNonProjectExpenses: EntryListItem[];
+  slices: ExpenseBreakdownSlice[];
+  positiveSlicesTotalCents: number;
+  crossPeriodRefundOffsetCents: number;
+  monthlyTrend: MonthlyExpensePoint[];
+  averageMonthlyNetExpenseCents: number;
+  averageProjectMonthlyNetExpenseCents: number;
+  averageNonProjectMonthlyNetExpenseCents: number;
+  averageMonthCount: number;
+};
+
+export type BackupMeta = {
+  lastExportedAt: string;
+  lastExportedFileName: string;
+  lastExportedEntryCount: number;
+  lastExportedProjectCount: number;
+};
+
+export type BackupReminderStatus = {
+  shouldRemind: boolean;
+  statusText: string;
+  detailText: string;
+  daysSinceLastExport: number | null;
+  newEntriesSinceLastExport: number;
 };
 
 export type CreateProjectInput = {

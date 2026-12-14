@@ -2,14 +2,24 @@ import { useEffect, useState } from 'react';
 import { useWindowDimensions } from 'react-native';
 
 import { type LedgerStore } from '../../db/ledger-store';
+import { type DatePreset } from '../../ledger/dates';
 import {
+  type EntryKind,
   type EntryListItem,
+  type EntryScopeFilter,
   type LedgerConfig,
   type ProjectSummary,
   type ValidatedBackupSummary,
 } from '../../ledger/types';
 
-export type LedgerTabId = 'overview' | 'projects' | 'entries';
+export type EntriesFilterPreset = {
+  token: number;
+  scope?: EntryScopeFilter;
+  kind?: EntryKind | 'all';
+  datePreset?: DatePreset;
+};
+
+export type LedgerTabId = 'overview' | 'projects' | 'entries' | 'stats';
 
 export const SETTINGS_ROUTE = 'settings';
 
@@ -47,6 +57,8 @@ export type ActiveSheet =
       initialKind: 'expense' | 'income';
       /** undefined = user must explicitly select project or non-project; string = prefilled project */
       prefillProjectId?: string;
+      /** When set, copies fields (except date) from an existing expense or income entry */
+      duplicateFrom?: EntryListItem;
     }
   | {
       type: 'createRefund';
@@ -82,6 +94,7 @@ export type LedgerUiActions = {
   openCreateEntry: (options?: {
     initialKind?: 'expense' | 'income';
     prefillProjectId?: string;
+    duplicateFrom?: EntryListItem;
   }) => void;
   openCreateRefund: (originalEntry: EntryListItem, refundableRemainingCents: number) => void;
   openEditEntry: (
@@ -94,6 +107,11 @@ export type LedgerUiActions = {
   openEditOpening: (ledger: LedgerConfig) => void;
   openRestorePreview: (fileName: string, summary: ValidatedBackupSummary) => void;
   switchTab: (tab: LedgerTabId) => void;
+  openEntriesWithFilter: (preset: {
+    scope?: EntryScopeFilter;
+    kind?: EntryKind | 'all';
+    datePreset?: DatePreset;
+  }) => void;
 };
 
 export type PreloadCallbacks = {

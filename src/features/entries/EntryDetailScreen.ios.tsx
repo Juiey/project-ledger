@@ -460,6 +460,18 @@ export function EntryDetailScreen({
         ) : null}
 
         <Section>
+          {detail.entry.kind === 'expense' || detail.entry.kind === 'income' ? (
+            <Button
+              label="再来一笔"
+              systemImage="doc.on.doc"
+              onPress={() =>
+                actions.openCreateEntry({
+                  initialKind: detail.entry.kind === 'income' ? 'income' : 'expense',
+                  duplicateFrom: detail.entry,
+                })
+              }
+            />
+          ) : null}
           <Button
             label="删除此记录"
             systemImage="trash"

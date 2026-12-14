@@ -51,11 +51,13 @@ import {
   type EntryKind,
   type EntryListItem,
   type EntryPageCursor,
+  type EntryScopeFilter,
   type FilteredEntriesResult,
   type ProjectSummary,
 } from '../../ledger/types';
 import { EntryRow, FloatingAddButton } from '../shared/LedgerRows.ios';
 import {
+  type EntriesFilterPreset,
   entryRoute,
   getErrorMessage,
   type LedgerUiActions,
@@ -70,6 +72,7 @@ type EntriesScreenProps = {
   store: LedgerStore;
   currency?: CurrencyCode;
   actions: LedgerUiActions;
+  filterPreset?: EntriesFilterPreset | null;
   onPreloadEntries?: (entries: EntryListItem[]) => void;
   onPreloadProjects?: (projects: ProjectSummary[]) => void;
 };
@@ -91,12 +94,14 @@ export function EntriesScreen({
   store,
   currency = DEFAULT_CURRENCY,
   actions,
+  filterPreset,
   onPreloadEntries,
   onPreloadProjects,
 }: EntriesScreenProps) {
   const revision = useStoreRevision(store);
   const searchState = useNativeState('');
   const [searchText, setSearchText] = useState('');
+  const [scopeFilter, setScopeFilter] = useState<EntryScopeFilter>('all');
   const [kindFilter, setKindFilter] = useState<EntryKind | 'all'>('all');
   const [datePreset, setDatePreset] = useState<DatePreset>('all');
   const [projectFilter, setProjectFilter] = useState<string>(PROJECT_FILTER_ALL);
@@ -107,6 +112,19 @@ export function EntriesScreen({
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const reqIdRef = useRef(0);
+  const lastPresetTokenRef = useRef(0);
+
+  useEffect(() => {
+    if (!filterPreset || filterPreset.token === lastPresetTokenRef.current) return;
+    lastPresetTokenRef.current = filterPreset.token;
+    searchState.set('');
+    setSearchText('');
+    const nextScope = filterPreset.scope ?? 'all';
+    setScopeFilter(nextScope);
+    setProjectFilter(nextScope === 'nonProject' ? PROJECT_FILTER_NONE : PROJECT_FILTER_ALL);
+    setKindFilter(filterPreset.kind ?? 'all');
+    setDatePreset(filterPreset.datePreset ?? 'all');
+  }, [filterPreset, searchState]);
 
   const todayStr = getTodayDateString();
 
@@ -121,14 +139,16 @@ export function EntriesScreen({
     return {
       search: searchText.trim() || undefined,
       kind: kindFilter,
+      scope: projectId === undefined ? scopeFilter : undefined,
       projectId,
       startDate: range.startDate,
       endDate: range.endDate,
     };
-  }, [datePreset, kindFilter, projectFilter, searchText, todayStr]);
+  }, [datePreset, kindFilter, projectFilter, scopeFilter, searchText, todayStr]);
 
   const hasActiveFilter =
     searchText.trim().length > 0 ||
+    scopeFilter !== 'all' ||
     kindFilter !== 'all' ||
     datePreset !== 'all' ||
     projectFilter !== PROJECT_FILTER_ALL;
@@ -192,36 +212,65 @@ export function EntriesScreen({
   const handleResetFilters = useCallback(() => {
     searchState.set('');
     setSearchText('');
+    setScopeFilter('all');
     setKindFilter('all');
     setDatePreset('all');
     setProjectFilter(PROJECT_FILTER_ALL);
   }, [searchState]);
 
+  const handleScopeChange = useCallback((next: EntryScopeFilter) => {
+    setScopeFilter(next);
+    if (next === 'all') {
+      setProjectFilter(PROJECT_FILTER_ALL);
+    } else if (next === 'nonProject') {
+      setProjectFilter(PROJECT_FILTER_NONE);
+    } else {
+      setProjectFilter(prev => (prev === PROJECT_FILTER_NONE ? PROJECT_FILTER_ALL : prev));
+    }
+  }, []);
+
+  const handleProjectFilterChange = useCallback((val: string) => {
+    setProjectFilter(val);
+    if (val === PROJECT_FILTER_ALL) {
+      setScopeFilter('all');
+    } else if (val === PROJECT_FILTER_NONE) {
+      setScopeFilter('nonProject');
+    } else {
+      setScopeFilter('project');
+    }
+  }, []);
+
   const filterSummaryChips = useMemo(() => {
     const parts: string[] = [];
-    if (kindFilter !== 'all') {
-      parts.push(kindFilter === 'expense' ? '仅支出' : kindFilter === 'income' ? '仅收入' : '仅退款');
-    }
-    if (datePreset !== 'all') {
-      parts.push(
-        datePreset === 'thisMonth'
-          ? '本月'
-          : datePreset === 'lastMonth'
-            ? '上月'
-            : '近 30 天',
-      );
-    }
     if (projectFilter === PROJECT_FILTER_NONE) {
       parts.push('非项目');
     } else if (projectFilter !== PROJECT_FILTER_ALL) {
       const match = projects.find(p => p.id === projectFilter);
       if (match) parts.push(match.name);
+    } else if (scopeFilter === 'project') {
+      parts.push('仅项目');
+    } else if (scopeFilter === 'nonProject') {
+      parts.push('非项目');
+    }
+    if (kindFilter !== 'all') {
+      parts.push(kindFilter === 'expense' ? '仅支出' : kindFilter === 'income' ? '仅收入' : '仅退款');
+    }
+    if (datePreset !== 'all') {
+      parts.push(
+        datePreset === 'thisWeek'
+          ? '本周'
+          : datePreset === 'thisMonth'
+            ? '本月'
+            : datePreset === 'lastMonth'
+              ? '上月'
+              : '近 30 天',
+      );
     }
     if (searchText.trim().length > 0) {
       parts.push(`“${searchText.trim()}”`);
     }
     return parts.join(' · ');
-  }, [datePreset, kindFilter, projectFilter, projects, searchText]);
+  }, [datePreset, kindFilter, projectFilter, projects, scopeFilter, searchText]);
 
   const grouped = useMemo(() => groupByDate(result?.items ?? []), [result?.items]);
 
@@ -259,6 +308,7 @@ export function EntriesScreen({
             onSelectionChange={val => {
               if (
                 val === 'all' ||
+                val === 'thisWeek' ||
                 val === 'thisMonth' ||
                 val === 'lastMonth' ||
                 val === 'last30Days'
@@ -268,6 +318,7 @@ export function EntriesScreen({
             }}
             modifiers={[pickerStyle('inline')]}>
             <Text modifiers={[tag('all')]}>全部日期</Text>
+            <Text modifiers={[tag('thisWeek')]}>本周</Text>
             <Text modifiers={[tag('thisMonth')]}>本月</Text>
             <Text modifiers={[tag('lastMonth')]}>上月</Text>
             <Text modifiers={[tag('last30Days')]}>近 30 天</Text>
@@ -275,13 +326,13 @@ export function EntriesScreen({
 
           <Divider />
 
-          <Menu label="按归属筛选" systemImage="folder">
+          <Menu label="按项目筛选" systemImage="folder">
             <Picker
               label="归属"
               selection={projectFilter}
               onSelectionChange={val => {
                 if (typeof val === 'string') {
-                  setProjectFilter(val);
+                  handleProjectFilterChange(val);
                 }
               }}
               modifiers={[pickerStyle('inline')]}>
@@ -363,6 +414,22 @@ export function EntriesScreen({
           }),
         ]}>
         <List modifiers={[listStyle('insetGrouped'), refreshable(loadInitial)]}>
+        <Section>
+          <Picker
+            label="花销归属"
+            selection={scopeFilter}
+            onSelectionChange={val => {
+              if (val === 'all' || val === 'project' || val === 'nonProject') {
+                handleScopeChange(val);
+              }
+            }}
+            modifiers={[pickerStyle('segmented')]}>
+            <Text modifiers={[tag('all')]}>全部</Text>
+            <Text modifiers={[tag('project')]}>项目</Text>
+            <Text modifiers={[tag('nonProject')]}>非项目</Text>
+          </Picker>
+        </Section>
+
         {hasActiveFilter && result ? (
           <Section
             header={
@@ -381,18 +448,35 @@ export function EntriesScreen({
                 当前条件：{filterSummaryChips}。筛选只改变列表与小计，不影响总览资金余额。
               </Text>
             }>
-            <LabeledContent label="筛选净收支">
-              <Text
-                modifiers={[
-                  font({ textStyle: 'body', weight: 'semibold' }),
-                  monospacedDigit(),
-                  foregroundStyle(
-                    result.filteredNetCashDeltaCents > 0 ? 'green' : 'primary',
-                  ),
-                ]}>
-                {formatCashDelta(result.filteredNetCashDeltaCents, currency)}
-              </Text>
-            </LabeledContent>
+            {result.filteredExpenseCents > 0 || result.filteredRefundCents > 0 ? (
+              <LabeledContent label="筛选净支出">
+                <Text
+                  modifiers={[
+                    font({ textStyle: 'body', weight: 'semibold' }),
+                    monospacedDigit(),
+                  ]}>
+                  {formatCents(
+                    result.filteredExpenseCents - result.filteredRefundCents,
+                    currency,
+                  )}
+                </Text>
+              </LabeledContent>
+            ) : null}
+            {result.filteredIncomeCents > 0 ||
+            (result.filteredExpenseCents === 0 && result.filteredRefundCents === 0) ? (
+              <LabeledContent label="筛选净收支">
+                <Text
+                  modifiers={[
+                    font({ textStyle: 'body', weight: 'semibold' }),
+                    monospacedDigit(),
+                    foregroundStyle(
+                      result.filteredNetCashDeltaCents > 0 ? 'green' : 'primary',
+                    ),
+                  ]}>
+                  {formatCashDelta(result.filteredNetCashDeltaCents, currency)}
+                </Text>
+              </LabeledContent>
+            ) : null}
             {result.filteredExpenseCents > 0 ? (
               <LabeledContent label="筛选支出">
                 <Text modifiers={[monospacedDigit()]}>

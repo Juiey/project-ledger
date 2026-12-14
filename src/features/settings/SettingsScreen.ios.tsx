@@ -22,14 +22,19 @@ import {
   refreshable,
   textSelection,
 } from '@expo/ui/swift-ui/modifiers';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-import { exportBackupToShareSheet, pickAndValidateBackupFile } from '../../backup/backup';
+import {
+  exportBackupToShareSheet,
+  pickAndValidateBackupFile,
+  readBackupMeta,
+} from '../../backup/backup';
 import { type LedgerStore } from '../../db/ledger-store';
 import { formatCurrencyPickerLabel } from '../../ledger/currencies';
 import { formatTimestampLocal } from '../../ledger/dates';
 import { formatCents } from '../../ledger/money';
-import { type LedgerOverview } from '../../ledger/types';
+import { evaluateBackupReminder } from '../../ledger/rules';
+import { type BackupMeta, type LedgerOverview } from '../../ledger/types';
 import {
   getErrorMessage,
   type LedgerUiActions,
@@ -50,6 +55,7 @@ export function SettingsScreen({ store, actions, isActive = true }: SettingsScre
 
   const [exporting, setExporting] = useState(false);
   const [picking, setPicking] = useState(false);
+  const [backupMeta, setBackupMeta] = useState<BackupMeta | null>(null);
   const [lastExportNote, setLastExportNote] = useState<string | null>(null);
   const [alertState, setAlertState] = useState<{ title: string; message: string } | null>(null);
   const reqIdRef = useRef(0);
@@ -58,9 +64,10 @@ export function SettingsScreen({ store, actions, isActive = true }: SettingsScre
     const reqId = ++reqIdRef.current;
     setError(null);
     try {
-      const next = await store.getOverview();
+      const [next, meta] = await Promise.all([store.getOverview(), readBackupMeta()]);
       if (reqId !== reqIdRef.current) return;
       setOverview(next);
+      setBackupMeta(meta);
     } catch (err) {
       if (reqId !== reqIdRef.current) return;
       setError(getErrorMessage(err, '读取账本设置失败'));
@@ -76,13 +83,20 @@ export function SettingsScreen({ store, actions, isActive = true }: SettingsScre
     void load();
   }, [isActive, load, revision]);
 
+  const backupReminder = useMemo(
+    () => evaluateBackupReminder(backupMeta, overview?.entryCount ?? 0),
+    [backupMeta, overview?.entryCount],
+  );
+
   const handleExport = useCallback(async () => {
     if (exporting) return;
     setExporting(true);
     try {
       const res = await exportBackupToShareSheet(store);
+      const refreshedMeta = await readBackupMeta();
+      setBackupMeta(refreshedMeta);
       setLastExportNote(
-        `已在 ${formatTimestampLocal(res.exportedAt)} 生成 ${res.fileName}（${res.projectCount} 个项目、${res.entryCount} 笔流水）。请确认已在分享面板中保存到“文件”或安全位置。`,
+        `已在 ${formatTimestampLocal(res.exportedAt)} 生成 ${res.fileName}（${res.projectCount} 个项目、${res.entryCount} 笔流水）。请确认已在分享面板中保存到“文件”或 iCloud 云盘。`,
       );
     } catch (err) {
       setAlertState({
@@ -172,12 +186,20 @@ export function SettingsScreen({ store, actions, isActive = true }: SettingsScre
 
         <Section
           title="备份与恢复"
-          footer={
-            <Text>
-              {lastExportNote ??
-                '导出后会打开系统分享面板，请选择“存储到文件”保存；关闭分享面板不代表文件已成功保存。恢复备份前会自动留存一份旧账本地快照。'}
+          footer={<Text>{lastExportNote ?? backupReminder.detailText}</Text>}>
+          <LabeledContent label="上次备份">
+            <Text
+              modifiers={[
+                monospacedDigit(),
+                foregroundStyle(
+                  backupReminder.shouldRemind
+                    ? 'orange'
+                    : { type: 'hierarchical', style: 'secondary' },
+                ),
+              ]}>
+              {backupReminder.statusText}
             </Text>
-          }>
+          </LabeledContent>
           <Button
             label={exporting ? '正在准备备份…' : '导出 JSON 备份'}
             systemImage="square.and.arrow.up"

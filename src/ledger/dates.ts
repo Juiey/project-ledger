@@ -85,7 +85,7 @@ export function getMonthDateRange(year: number, month: number): { start: string;
   };
 }
 
-export type DatePreset = 'all' | 'thisMonth' | 'lastMonth' | 'last30Days';
+export type DatePreset = 'all' | 'thisWeek' | 'thisMonth' | 'lastMonth' | 'last30Days';
 
 export function resolveDatePresetRange(
   preset: DatePreset,
@@ -98,6 +98,12 @@ export function resolveDatePresetRange(
   const year = today.getFullYear();
   const month = today.getMonth() + 1;
 
+  if (preset === 'thisWeek') {
+    const daysSinceMonday = (today.getDay() + 6) % 7;
+    const start = addDaysToDateString(todayStr, -daysSinceMonday);
+    const end = addDaysToDateString(start, 6);
+    return { startDate: start, endDate: end };
+  }
   if (preset === 'thisMonth') {
     const { start, end } = getMonthDateRange(year, month);
     return { startDate: start, endDate: end };
@@ -139,6 +145,93 @@ export function formatDaySectionHeader(
     return `昨天 · ${formatted}`;
   }
   return formatted;
+}
+
+export type MonthBucket = {
+  monthKey: string;
+  year: number;
+  month: number;
+  label: string;
+  startDate: string;
+  endDate: string;
+};
+
+export function getRecentMonthBuckets(
+  todayStr: string = getTodayDateString(),
+  count = 6,
+): MonthBucket[] {
+  const safeCount = Math.max(1, Math.floor(count));
+  const today = dateStringToLocalDate(todayStr);
+  const baseYear = today.getFullYear();
+  const baseMonthIndex = today.getMonth();
+  const buckets: MonthBucket[] = [];
+
+  for (let offset = safeCount - 1; offset >= 0; offset -= 1) {
+    const d = new Date(baseYear, baseMonthIndex - offset, 1, 12, 0, 0, 0);
+    const year = d.getFullYear();
+    const month = d.getMonth() + 1;
+    const { start, end } = getMonthDateRange(year, month);
+    buckets.push({
+      monthKey: `${year}-${String(month).padStart(2, '0')}`,
+      year,
+      month,
+      label: `${month}月`,
+      startDate: start,
+      endDate: end,
+    });
+  }
+
+  return buckets;
+}
+
+export function daysSinceTimestamp(
+  isoOrMs: string | number,
+  nowMs: number = Date.now(),
+): number {
+  const target = typeof isoOrMs === 'number' ? new Date(isoOrMs) : new Date(isoOrMs);
+  if (Number.isNaN(target.getTime())) {
+    return Number.POSITIVE_INFINITY;
+  }
+  const now = new Date(nowMs);
+  const startOfTarget = new Date(
+    target.getFullYear(),
+    target.getMonth(),
+    target.getDate(),
+    12,
+    0,
+    0,
+    0,
+  );
+  const startOfNow = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 12, 0, 0, 0);
+  const diffDays = Math.round((startOfNow.getTime() - startOfTarget.getTime()) / 86_400_000);
+  return Math.max(0, diffDays);
+}
+
+export function formatRelativeBackupTime(
+  isoOrMs: string | number,
+  nowMs: number = Date.now(),
+): string {
+  const target = typeof isoOrMs === 'number' ? new Date(isoOrMs) : new Date(isoOrMs);
+  if (Number.isNaN(target.getTime())) {
+    return '未知';
+  }
+  const diffMs = nowMs - target.getTime();
+  if (diffMs >= 0 && diffMs < 60_000) {
+    return '刚刚';
+  }
+  const hh = String(target.getHours()).padStart(2, '0');
+  const mm = String(target.getMinutes()).padStart(2, '0');
+  const days = daysSinceTimestamp(isoOrMs, nowMs);
+  if (days === 0) {
+    return `今天 ${hh}:${mm}`;
+  }
+  if (days === 1) {
+    return `昨天 ${hh}:${mm}`;
+  }
+  if (days < 30) {
+    return `${days} 天前`;
+  }
+  return localDateToDateString(target);
 }
 
 export function formatTimestampLocal(isoOrMs: string | number): string {

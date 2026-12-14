@@ -1,5 +1,11 @@
 import { type CurrencyCode, DEFAULT_CURRENCY, isSupportedCurrency } from '../ledger/currencies';
 import {
+  type DatePreset,
+  getRecentMonthBuckets,
+  getTodayDateString,
+  resolveDatePresetRange,
+} from '../ledger/dates';
+import {
   assertSafeCentsSum,
   computeProgressValue,
   computeUsagePercent,
@@ -12,9 +18,12 @@ import {
   type EntryListItem,
   type EntryPageCursor,
   type EntryRecord,
+  type ExpenseAnalytics,
+  type ExpenseBreakdownSlice,
   type FilteredEntriesResult,
   type LedgerConfig,
   type LedgerOverview,
+  type MonthlyExpensePoint,
   type ProjectRecord,
   type ProjectSummary,
 } from '../ledger/types';
@@ -468,6 +477,10 @@ export async function queryFilteredEntries(
       baseConditions.push('ef.effective_project_id = ?');
       baseParams.push(filter.projectId);
     }
+  } else if (filter.scope === 'project') {
+    baseConditions.push('ef.effective_project_id IS NOT NULL');
+  } else if (filter.scope === 'nonProject') {
+    baseConditions.push('ef.effective_project_id IS NULL');
   }
 
   if (filter.startDate) {
@@ -571,6 +584,222 @@ export async function getEarliestEntryDate(conn: SqlConnection): Promise<string 
     'SELECT MIN(occurred_on) AS earliest FROM entries;',
   );
   return row?.earliest ?? null;
+}
+
+export async function getExpenseAnalytics(
+  conn: SqlConnection,
+  period: DatePreset = 'thisMonth',
+  todayStr: string = getTodayDateString(),
+): Promise<ExpenseAnalytics | null> {
+  const ledger = await getLedgerConfig(conn);
+  if (!ledger) return null;
+
+  const { startDate, endDate } = resolveDatePresetRange(period, todayStr);
+  const rangeConditions: string[] = [];
+  const rangeParams: SqlBindValue[] = [];
+  if (startDate) {
+    rangeConditions.push('occurred_on >= ?');
+    rangeParams.push(startDate);
+  }
+  if (endDate) {
+    rangeConditions.push('occurred_on <= ?');
+    rangeParams.push(endDate);
+  }
+  const entryRangeWhere =
+    rangeConditions.length > 0 ? `WHERE ${rangeConditions.join(' AND ')}` : '';
+  const efRangeAnd =
+    rangeConditions.length > 0
+      ? `AND ${rangeConditions.map(c => `ef.${c}`).join(' AND ')}`
+      : '';
+
+  const periodRow = await conn.getFirstAsync<{
+    expense_cents: number;
+    refund_cents: number;
+    income_cents: number;
+    expense_count: number;
+    refund_count: number;
+    projects_net_expense_cents: number;
+    projects_expense_count: number;
+    non_project_net_expense_cents: number;
+    non_project_expense_count: number;
+  }>(
+    `
+    SELECT
+      COALESCE(SUM(CASE WHEN e.kind = 'expense' THEN e.amount_cents ELSE 0 END), 0) AS expense_cents,
+      COALESCE(SUM(CASE WHEN e.kind = 'refund' THEN e.amount_cents ELSE 0 END), 0) AS refund_cents,
+      COALESCE(SUM(CASE WHEN e.kind = 'income' THEN e.amount_cents ELSE 0 END), 0) AS income_cents,
+      COALESCE(SUM(CASE WHEN e.kind = 'expense' THEN 1 ELSE 0 END), 0) AS expense_count,
+      COALESCE(SUM(CASE WHEN e.kind = 'refund' THEN 1 ELSE 0 END), 0) AS refund_count,
+      COALESCE(SUM(CASE WHEN ef.effective_project_id IS NOT NULL THEN ef.cost_delta ELSE 0 END), 0) AS projects_net_expense_cents,
+      COALESCE(SUM(CASE WHEN ef.effective_project_id IS NOT NULL AND e.kind = 'expense' THEN 1 ELSE 0 END), 0) AS projects_expense_count,
+      COALESCE(SUM(CASE WHEN ef.effective_project_id IS NULL THEN ef.cost_delta ELSE 0 END), 0) AS non_project_net_expense_cents,
+      COALESCE(SUM(CASE WHEN ef.effective_project_id IS NULL AND e.kind = 'expense' THEN 1 ELSE 0 END), 0) AS non_project_expense_count
+    FROM entries AS e
+    JOIN entry_effects AS ef ON ef.id = e.id
+    ${entryRangeWhere.replace(/occurred_on/g, 'e.occurred_on')};
+    `,
+    rangeParams,
+  );
+
+  const nonProjectTopRows = await conn.getAllAsync<EntryListRow>(
+    `
+    ${ENTRY_LIST_SELECT_SQL}
+    WHERE e.kind = 'expense'
+      AND ef.effective_project_id IS NULL
+      ${efRangeAnd.replace(/ef\.occurred_on/g, 'e.occurred_on')}
+    ORDER BY (e.amount_cents - COALESCE(ref_agg.refunded_cents, 0)) DESC, e.occurred_on DESC, e.created_at DESC
+    LIMIT 3;
+    `,
+    rangeParams,
+  );
+  const topNonProjectExpenses = nonProjectTopRows
+    .map(mapEntryListRow)
+    .filter(item => item.netCostCents > 0);
+
+  const breakdownRows = await conn.getAllAsync<{
+    project_id: string | null;
+    project_name: string | null;
+    project_archived_at: number | null;
+    net_expense_cents: number;
+    expense_count: number;
+  }>(
+    `
+    SELECT
+      ef.effective_project_id AS project_id,
+      p.name AS project_name,
+      p.archived_at AS project_archived_at,
+      COALESCE(SUM(ef.cost_delta), 0) AS net_expense_cents,
+      COALESCE(SUM(CASE WHEN ef.kind = 'expense' THEN 1 ELSE 0 END), 0) AS expense_count
+    FROM entry_effects AS ef
+    LEFT JOIN projects AS p ON p.id = ef.effective_project_id
+    WHERE ef.kind IN ('expense', 'refund')
+      ${efRangeAnd}
+    GROUP BY ef.effective_project_id, p.name, p.archived_at
+    ORDER BY net_expense_cents DESC, expense_count DESC, COALESCE(p.name, '') ASC;
+    `,
+    rangeParams,
+  );
+
+  let positiveSlicesTotalCents = 0;
+  let crossPeriodRefundOffsetCents = 0;
+  const positiveRaw: typeof breakdownRows = [];
+
+  for (const row of breakdownRows) {
+    if (row.net_expense_cents > 0) {
+      positiveSlicesTotalCents += row.net_expense_cents;
+      positiveRaw.push(row);
+    } else if (row.net_expense_cents < 0) {
+      crossPeriodRefundOffsetCents += -row.net_expense_cents;
+    }
+  }
+
+  const slices: ExpenseBreakdownSlice[] = positiveRaw.map(row => ({
+    projectId: row.project_id,
+    name: row.project_id === null ? '非项目' : (row.project_name ?? '未命名项目'),
+    isArchived: row.project_archived_at !== null,
+    netExpenseCents: row.net_expense_cents,
+    expenseCount: row.expense_count,
+    sharePercent:
+      positiveSlicesTotalCents > 0
+        ? Math.round((row.net_expense_cents / positiveSlicesTotalCents) * 100)
+        : 0,
+  }));
+
+  const monthBuckets = getRecentMonthBuckets(todayStr, 6);
+  const trendStart = monthBuckets[0].startDate;
+  const trendEnd = monthBuckets[monthBuckets.length - 1].endDate;
+
+  const trendRows = await conn.getAllAsync<{
+    month_key: string;
+    net_expense_cents: number;
+    project_net_expense_cents: number;
+    non_project_net_expense_cents: number;
+    expense_cents: number;
+    refund_cents: number;
+    income_cents: number;
+    entry_count: number;
+  }>(
+    `
+    SELECT
+      substr(ef.occurred_on, 1, 7) AS month_key,
+      COALESCE(SUM(ef.cost_delta), 0) AS net_expense_cents,
+      COALESCE(SUM(CASE WHEN ef.effective_project_id IS NOT NULL THEN ef.cost_delta ELSE 0 END), 0) AS project_net_expense_cents,
+      COALESCE(SUM(CASE WHEN ef.effective_project_id IS NULL THEN ef.cost_delta ELSE 0 END), 0) AS non_project_net_expense_cents,
+      COALESCE(SUM(CASE WHEN ef.kind = 'expense' THEN e.amount_cents ELSE 0 END), 0) AS expense_cents,
+      COALESCE(SUM(CASE WHEN ef.kind = 'refund' THEN e.amount_cents ELSE 0 END), 0) AS refund_cents,
+      COALESCE(SUM(CASE WHEN ef.kind = 'income' THEN e.amount_cents ELSE 0 END), 0) AS income_cents,
+      COUNT(*) AS entry_count
+    FROM entry_effects AS ef
+    JOIN entries AS e ON e.id = ef.id
+    WHERE ef.occurred_on >= ? AND ef.occurred_on <= ?
+    GROUP BY substr(ef.occurred_on, 1, 7);
+    `,
+    [trendStart, trendEnd],
+  );
+
+  const trendByMonth = new Map(trendRows.map(r => [r.month_key, r]));
+  const monthlyTrend: MonthlyExpensePoint[] = monthBuckets.map(bucket => {
+    const matched = trendByMonth.get(bucket.monthKey);
+    return {
+      monthKey: bucket.monthKey,
+      label: bucket.label,
+      netExpenseCents: matched?.net_expense_cents ?? 0,
+      projectNetExpenseCents: matched?.project_net_expense_cents ?? 0,
+      nonProjectNetExpenseCents: matched?.non_project_net_expense_cents ?? 0,
+      expenseCents: matched?.expense_cents ?? 0,
+      refundCents: matched?.refund_cents ?? 0,
+      incomeCents: matched?.income_cents ?? 0,
+      entryCount: matched?.entry_count ?? 0,
+    };
+  });
+
+  const openedMonthKey = ledger.openedOn.slice(0, 7);
+  const eligibleMonths = monthlyTrend.filter(m => m.monthKey >= openedMonthKey);
+  const avgSample = eligibleMonths.length > 0 ? eligibleMonths : monthlyTrend;
+  const avgSum = avgSample.reduce((sum, m) => sum + Math.max(0, m.netExpenseCents), 0);
+  const avgProjectSum = avgSample.reduce(
+    (sum, m) => sum + Math.max(0, m.projectNetExpenseCents),
+    0,
+  );
+  const avgNonProjectSum = avgSample.reduce(
+    (sum, m) => sum + Math.max(0, m.nonProjectNetExpenseCents),
+    0,
+  );
+  const averageMonthlyNetExpenseCents =
+    avgSample.length > 0 ? Math.round(avgSum / avgSample.length) : 0;
+  const averageProjectMonthlyNetExpenseCents =
+    avgSample.length > 0 ? Math.round(avgProjectSum / avgSample.length) : 0;
+  const averageNonProjectMonthlyNetExpenseCents =
+    avgSample.length > 0 ? Math.round(avgNonProjectSum / avgSample.length) : 0;
+
+  const expenseCents = periodRow?.expense_cents ?? 0;
+  const refundCents = periodRow?.refund_cents ?? 0;
+
+  return {
+    currency: ledger.currency,
+    period,
+    startDate,
+    endDate,
+    expenseCents,
+    refundCents,
+    netExpenseCents: expenseCents - refundCents,
+    incomeCents: periodRow?.income_cents ?? 0,
+    expenseCount: periodRow?.expense_count ?? 0,
+    refundCount: periodRow?.refund_count ?? 0,
+    projectsNetExpenseCents: periodRow?.projects_net_expense_cents ?? 0,
+    projectsExpenseCount: periodRow?.projects_expense_count ?? 0,
+    nonProjectNetExpenseCents: periodRow?.non_project_net_expense_cents ?? 0,
+    nonProjectExpenseCount: periodRow?.non_project_expense_count ?? 0,
+    topNonProjectExpenses,
+    slices,
+    positiveSlicesTotalCents,
+    crossPeriodRefundOffsetCents,
+    monthlyTrend,
+    averageMonthlyNetExpenseCents,
+    averageProjectMonthlyNetExpenseCents,
+    averageNonProjectMonthlyNetExpenseCents,
+    averageMonthCount: avgSample.length,
+  };
 }
 
 export async function exportRawLedgerData(conn: SqlConnection): Promise<{

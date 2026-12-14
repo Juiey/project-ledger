@@ -22,8 +22,10 @@ import { OverviewScreen } from '../features/overview/OverviewScreen.ios';
 import { ProjectDetailScreen } from '../features/projects/ProjectDetailScreen.ios';
 import { ProjectsScreen } from '../features/projects/ProjectsScreen.ios';
 import { SettingsScreen } from '../features/settings/SettingsScreen.ios';
+import { StatsScreen } from '../features/stats/StatsScreen.ios';
 import {
   type ActiveSheet,
+  type EntriesFilterPreset,
   entryRoute,
   type LedgerTabId,
   type LedgerUiActions,
@@ -143,6 +145,7 @@ export function LedgerTabs({ store, initialProjectId }: LedgerTabsProps) {
     initialProjectId ? [projectRoute(initialProjectId)] : [],
   );
   const [entriesPath, setEntriesPath] = useState<string[]>([]);
+  const [statsPath, setStatsPath] = useState<string[]>([]);
 
   // Pre-mounted destination routes per tab + cached item metadata so pushed screens
   // already carry their exact navigationTitle and Toolbar before the push slide begins.
@@ -151,9 +154,11 @@ export function LedgerTabs({ store, initialProjectId }: LedgerTabsProps) {
   const [overviewPreload, setOverviewPreload] = useState<string[]>([]);
   const [projectsPreload, setProjectsPreload] = useState<string[]>([]);
   const [entriesPreload, setEntriesPreload] = useState<string[]>([]);
+  const [statsPreload, setStatsPreload] = useState<string[]>([]);
 
   const [activeSheet, setActiveSheet] = useState<ActiveSheet | null>(null);
   const [sheetDirty, setSheetDirty] = useState(false);
+  const [entriesFilterPreset, setEntriesFilterPreset] = useState<EntriesFilterPreset | null>(null);
 
   const registerProjects = useCallback(
     (tab: LedgerTabId, projects: ProjectSummary[]) => {
@@ -164,6 +169,8 @@ export function LedgerTabs({ store, initialProjectId }: LedgerTabsProps) {
         setOverviewPreload(prev => mergeRoutes(prev, routes));
       } else if (tab === 'projects') {
         setProjectsPreload(prev => mergeRoutes(prev, routes));
+      } else if (tab === 'stats') {
+        setStatsPreload(prev => mergeRoutes(prev, routes));
       } else {
         setEntriesPreload(prev => mergeRoutes(prev, routes));
       }
@@ -180,6 +187,8 @@ export function LedgerTabs({ store, initialProjectId }: LedgerTabsProps) {
         setOverviewPreload(prev => mergeRoutes(prev, routes));
       } else if (tab === 'projects') {
         setProjectsPreload(prev => mergeRoutes(prev, routes));
+      } else if (tab === 'stats') {
+        setStatsPreload(prev => mergeRoutes(prev, routes));
       } else {
         setEntriesPreload(prev => mergeRoutes(prev, routes));
       }
@@ -211,6 +220,14 @@ export function LedgerTabs({ store, initialProjectId }: LedgerTabsProps) {
     (items: ProjectSummary[]) => registerProjects('entries', items),
     [registerProjects],
   );
+  const preloadStatsProjects = useCallback(
+    (items: ProjectSummary[]) => registerProjects('stats', items),
+    [registerProjects],
+  );
+  const preloadStatsEntries = useCallback(
+    (items: EntryListItem[]) => registerEntries('stats', items),
+    [registerEntries],
+  );
 
   const closeSheet = useCallback(() => {
     setSheetDirty(false);
@@ -226,6 +243,7 @@ export function LedgerTabs({ store, initialProjectId }: LedgerTabsProps) {
           draftId: generateDraftId(),
           initialKind: options?.initialKind ?? 'expense',
           prefillProjectId: options?.prefillProjectId,
+          duplicateFrom: options?.duplicateFrom,
         });
       },
       openCreateRefund: (originalEntry, refundableRemainingCents) => {
@@ -278,6 +296,16 @@ export function LedgerTabs({ store, initialProjectId }: LedgerTabsProps) {
       switchTab: tab => {
         setActiveTab(tab);
       },
+      openEntriesWithFilter: preset => {
+        setEntriesPath([]);
+        setEntriesFilterPreset(prev => ({
+          token: (prev?.token ?? 0) + 1,
+          scope: preset.scope,
+          kind: preset.kind,
+          datePreset: preset.datePreset,
+        }));
+        setActiveTab('entries');
+      },
     }),
     [],
   );
@@ -288,9 +316,11 @@ export function LedgerTabs({ store, initialProjectId }: LedgerTabsProps) {
     setOverviewPath([]);
     setProjectsPath([]);
     setEntriesPath([]);
+    setStatsPath([]);
     setOverviewPreload([]);
     setProjectsPreload([]);
     setEntriesPreload([]);
+    setStatsPreload([]);
     setProjectCache({});
     setEntryCache({});
     setActiveTab('overview');
@@ -312,7 +342,9 @@ export function LedgerTabs({ store, initialProjectId }: LedgerTabsProps) {
           ? preloadOverviewEntries
           : tab === 'projects'
             ? preloadProjectsEntries
-            : preloadEntriesTab;
+            : tab === 'stats'
+              ? preloadStatsEntries
+              : preloadEntriesTab;
 
       return uniqueRoutes.map(route => {
         const isActive = path.includes(route);
@@ -375,6 +407,7 @@ export function LedgerTabs({ store, initialProjectId }: LedgerTabsProps) {
       preloadEntriesTab,
       preloadOverviewEntries,
       preloadProjectsEntries,
+      preloadStatsEntries,
       projectCache,
       store,
     ],
@@ -384,7 +417,12 @@ export function LedgerTabs({ store, initialProjectId }: LedgerTabsProps) {
     <TabView
       selection={activeTab}
       onSelectionChange={selection => {
-        if (selection === 'overview' || selection === 'projects' || selection === 'entries') {
+        if (
+          selection === 'overview' ||
+          selection === 'projects' ||
+          selection === 'entries' ||
+          selection === 'stats'
+        ) {
           setActiveTab(selection);
         }
       }}
@@ -424,10 +462,23 @@ export function LedgerTabs({ store, initialProjectId }: LedgerTabsProps) {
             store={store}
             currency={ledgerCurrency}
             actions={actions}
+            filterPreset={entriesFilterPreset}
             onPreloadEntries={preloadEntriesTab}
             onPreloadProjects={preloadEntriesProjects}
           />
           {renderDestinations('entries', entriesPath, setEntriesPath, entriesPreload, false)}
+        </NavigationStack>
+      </TabView.Tab>
+
+      <TabView.Tab value="stats" label="统计" systemImage="chart.pie.fill">
+        <NavigationStack path={statsPath} onPathChange={setStatsPath}>
+          <StatsScreen
+            store={store}
+            actions={actions}
+            onPreloadProjects={preloadStatsProjects}
+            onPreloadEntries={preloadStatsEntries}
+          />
+          {renderDestinations('stats', statsPath, setStatsPath, statsPreload, false)}
         </NavigationStack>
       </TabView.Tab>
     </TabView>

@@ -27,6 +27,7 @@ import {
   keyboardType,
   lineLimit,
   monospacedDigit,
+  multilineTextAlignment,
   navigationBarTitleDisplayMode,
   navigationTitle,
   onSubmit,
@@ -159,6 +160,27 @@ export function EntrySheetContent({
       };
     }
 
+    if (config.type === 'createEntry' && config.duplicateFrom) {
+      const src = config.duplicateFrom;
+      if (
+        src.originalCurrency &&
+        src.originalCurrency !== baseCurrency &&
+        src.originalAmountCents !== null &&
+        src.exchangeRate
+      ) {
+        return {
+          currency: src.originalCurrency,
+          amountStr: centsToEditableString(src.originalAmountCents),
+          rateStr: src.exchangeRate,
+        };
+      }
+      return {
+        currency: baseCurrency,
+        amountStr: centsToEditableString(src.amountCents),
+        rateStr: '1',
+      };
+    }
+
     return {
       currency: baseCurrency,
       amountStr: '',
@@ -175,11 +197,19 @@ export function EntrySheetContent({
       ? `${config.originalEntry.title}退款`
       : config.type === 'editEntry'
         ? config.entry.title
-        : '';
+        : config.duplicateFrom
+          ? config.duplicateFrom.title
+          : '';
 
   const initialProjectChoice =
     config.type === 'createEntry'
-      ? config.prefillProjectId ?? PROJECT_UNSET
+      ? config.duplicateFrom
+        ? config.duplicateFrom.projectId === null
+          ? PROJECT_NONE
+          : config.duplicateFrom.effectiveProjectArchived
+            ? PROJECT_UNSET
+            : config.duplicateFrom.projectId
+        : config.prefillProjectId ?? PROJECT_UNSET
       : config.type === 'editEntry'
         ? config.entry.projectId ?? PROJECT_NONE
         : PROJECT_NONE;
@@ -187,9 +217,24 @@ export function EntrySheetContent({
   const initialDateStr =
     config.type === 'editEntry' ? config.entry.occurredOn : todayStr;
 
-  const initialQuantity = config.type === 'editEntry' ? config.entry.quantity : 1;
-  const initialMerchant = config.type === 'editEntry' ? config.entry.merchant ?? '' : '';
-  const initialNote = config.type === 'editEntry' ? config.entry.note ?? '' : '';
+  const initialQuantity =
+    config.type === 'editEntry'
+      ? config.entry.quantity
+      : config.type === 'createEntry' && config.duplicateFrom
+        ? config.duplicateFrom.quantity
+        : 1;
+  const initialMerchant =
+    config.type === 'editEntry'
+      ? config.entry.merchant ?? ''
+      : config.type === 'createEntry' && config.duplicateFrom
+        ? config.duplicateFrom.merchant ?? ''
+        : '';
+  const initialNote =
+    config.type === 'editEntry'
+      ? config.entry.note ?? ''
+      : config.type === 'createEntry' && config.duplicateFrom
+        ? config.duplicateFrom.note ?? ''
+        : '';
 
   const amountNativeState = useNativeState(initialAmountStr);
   const exchangeRateNativeState = useNativeState(initialExchangeRateStr);
@@ -208,7 +253,7 @@ export function EntrySheetContent({
   const [merchant, setMerchant] = useState(initialMerchant);
   const [note, setNote] = useState(initialNote);
   const [moreExpanded, setMoreExpanded] = useState(
-    config.type === 'editEntry' &&
+    (config.type === 'editEntry' || (config.type === 'createEntry' && Boolean(config.duplicateFrom))) &&
       (initialQuantity > 1 || initialMerchant.length > 0 || initialNote.length > 0),
   );
 
@@ -749,18 +794,18 @@ export function EntrySheetContent({
           : kind === 'income'
             ? '编辑收入'
             : '编辑退款'
-        : '记一笔';
+        : config.duplicateFrom
+          ? '再来一笔'
+          : '记一笔';
 
   const selectedCurrencyMeta = getCurrencyMeta(selectedCurrency);
   const baseCurrencyMeta = getCurrencyMeta(activeBaseCurrency);
 
   const amountLabel = isForeignCurrency
     ? `原币金额（${selectedCurrency}）`
-    : kind === 'expense'
-      ? '实付总额'
-      : kind === 'income'
-        ? '实收金额'
-        : '退款金额';
+    : kind === 'refund'
+      ? '退款金额'
+      : '金额';
   const amountPlaceholder =
     selectedCurrencyMeta.displayDecimals === 0 ? '例如 5000' : '0.00';
   const titleLabel =
@@ -795,17 +840,11 @@ export function EntrySheetContent({
           if (!open && !submitting) setPendingWarning(null);
         }}>
         <Alert.Trigger>
-          <ConfirmationDialog
-            title="放弃未保存的更改？"
-            titleVisibility="visible"
-            isPresented={discardDialogOpen}
-            onIsPresentedChange={setDiscardDialogOpen}>
-            <ConfirmationDialog.Trigger>
-              <Toolbar
-                modifiers={[
-                  navigationTitle(sheetTitle),
-                  navigationBarTitleDisplayMode('inline'),
-                ]}>
+          <Toolbar
+            modifiers={[
+              navigationTitle(sheetTitle),
+              navigationBarTitleDisplayMode('inline'),
+            ]}>
                 <Form>
                   {config.type === 'createEntry' ? (
                     <Section>
@@ -864,7 +903,7 @@ export function EntrySheetContent({
                         </Text>
                       ) : kind === 'expense' ? (
                         <Text>
-                          实付总额请填写实际支付的总金额（已包含优惠或一起付的费用），不会再乘数量。
+                          金额请填写实际支付的总额（已包含优惠或一起付的费用），不会再乘数量。
                         </Text>
                       ) : kind === 'income' ? (
                         <Text>收入统一归入共享资金，不增加单个项目预算。</Text>
@@ -882,6 +921,7 @@ export function EntrySheetContent({
                           setValidationError(null);
                         }}
                         modifiers={[
+                          multilineTextAlignment('trailing'),
                           submitLabel('next'),
                           onSubmit(() => {
                             void amountFieldRef.current?.focus();
@@ -899,7 +939,11 @@ export function EntrySheetContent({
                           setAmountRaw(val);
                           setValidationError(null);
                         }}
-                        modifiers={[keyboardType('decimal-pad'), submitLabel('done')]}
+                        modifiers={[
+                          multilineTextAlignment('trailing'),
+                          keyboardType('decimal-pad'),
+                          submitLabel('done'),
+                        ]}
                       />
                     </LabeledContent>
 
@@ -930,7 +974,11 @@ export function EntrySheetContent({
                               setExchangeRateRaw(val);
                               setValidationError(null);
                             }}
-                            modifiers={[keyboardType('decimal-pad'), submitLabel('done')]}
+                            modifiers={[
+                              multilineTextAlignment('trailing'),
+                              keyboardType('decimal-pad'),
+                              submitLabel('done'),
+                            ]}
                           />
                         </LabeledContent>
 
@@ -1056,6 +1104,7 @@ export function EntrySheetContent({
                             text={merchantNativeState}
                             placeholder="选填"
                             onTextChange={setMerchant}
+                            modifiers={[multilineTextAlignment('trailing')]}
                           />
                         </LabeledContent>
                       ) : null}
@@ -1088,12 +1137,31 @@ export function EntrySheetContent({
 
                 <Toolbar.Content>
                   <ToolbarItem placement="topBarLeading">
-                    <Button
-                      label="取消"
-                      role="cancel"
-                      onPress={handleCancelPress}
-                      modifiers={[disabled(submitting)]}
-                    />
+                    <ConfirmationDialog
+                      title="放弃未保存的更改？"
+                      titleVisibility="visible"
+                      isPresented={discardDialogOpen}
+                      onIsPresentedChange={setDiscardDialogOpen}>
+                      <ConfirmationDialog.Trigger>
+                        <Button
+                          label="取消"
+                          role="cancel"
+                          onPress={handleCancelPress}
+                          modifiers={[disabled(submitting)]}
+                        />
+                      </ConfirmationDialog.Trigger>
+                      <ConfirmationDialog.Actions>
+                        <Button label="放弃更改" role="destructive" onPress={onClose} />
+                        <Button
+                          label="继续编辑"
+                          role="cancel"
+                          onPress={() => setDiscardDialogOpen(false)}
+                        />
+                      </ConfirmationDialog.Actions>
+                      <ConfirmationDialog.Message>
+                        <Text>关闭面板后，当前填写的内容将不会被保存。</Text>
+                      </ConfirmationDialog.Message>
+                    </ConfirmationDialog>
                   </ToolbarItem>
                   <ToolbarItem placement="confirmationAction">
                     <Button
@@ -1103,20 +1171,7 @@ export function EntrySheetContent({
                     />
                   </ToolbarItem>
                 </Toolbar.Content>
-              </Toolbar>
-            </ConfirmationDialog.Trigger>
-            <ConfirmationDialog.Actions>
-              <Button label="放弃更改" role="destructive" onPress={onClose} />
-              <Button
-                label="继续编辑"
-                role="cancel"
-                onPress={() => setDiscardDialogOpen(false)}
-              />
-            </ConfirmationDialog.Actions>
-            <ConfirmationDialog.Message>
-              <Text>关闭面板后，当前填写的内容将不会被保存。</Text>
-            </ConfirmationDialog.Message>
-          </ConfirmationDialog>
+          </Toolbar>
         </Alert.Trigger>
         <Alert.Actions>
           <Button
