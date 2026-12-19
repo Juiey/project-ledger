@@ -48,6 +48,7 @@ import {
   type ImpactPreview,
 } from '../../ledger/types';
 import { EntryRow } from '../shared/LedgerRows.ios';
+import { useTimeFormat } from '../shared/timePreferences';
 import {
   entryRoute,
   getErrorMessage,
@@ -89,6 +90,7 @@ export function EntryDetailScreen({
   onPreloadEntries,
 }: EntryDetailScreenProps) {
   const revision = useStoreRevision(store);
+  const [timeFormat] = useTimeFormat();
   const [detail, setDetail] = useState<EntryDetail | null>(() => makeInitialDetail(initialEntry));
   const [loading, setLoading] = useState(!initialEntry);
   const [relationsLoaded, setRelationsLoaded] = useState(false);
@@ -398,6 +400,7 @@ export function EntryDetailScreen({
                       detail.entry.checkInTime,
                       detail.entry.checkOutTime,
                       detail.entry.durationMinutes,
+                      timeFormat,
                     )}
                   </Text>
                 </LabeledContent>

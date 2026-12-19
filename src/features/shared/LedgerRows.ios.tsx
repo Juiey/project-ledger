@@ -51,6 +51,7 @@ import {
   type ProjectSummary,
 } from '../../ledger/types';
 import { NON_PROJECT_SCOPE_COLOR, PROJECT_SCOPE_COLOR } from '../stats/chartColors.ios';
+import { useTimeFormat } from './timePreferences';
 import { useIsLargeText } from './useLedgerData';
 
 export function ProjectProgressRow({
@@ -263,6 +264,7 @@ export function EntryRow({
   hideProjectName?: boolean;
 }) {
   const isLargeText = useIsLargeText();
+  const [timeFormat] = useTimeFormat();
   const isPositive = entry.kind === 'income' || entry.kind === 'refund';
   const kindText = entryKindLabel(entry.kind);
 
@@ -316,7 +318,12 @@ export function EntryRow({
       : null;
   const sessionText =
     entry.kind === 'income' && entry.checkInTime && entry.checkOutTime
-      ? formatRoomSessionRange(entry.checkInTime, entry.checkOutTime, entry.durationMinutes)
+      ? formatRoomSessionRange(
+          entry.checkInTime,
+          entry.checkOutTime,
+          entry.durationMinutes,
+          timeFormat,
+        )
       : null;
 
   const subtitleParts: string[] = [];

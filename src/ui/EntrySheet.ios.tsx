@@ -58,7 +58,6 @@ import {
   getTodayDateString,
   localDateToDateString,
   subtractMinutesFromTimeString,
-  timeStringToLocalDate,
 } from '../ledger/dates';
 import {
   centsToEditableString,
@@ -87,7 +86,9 @@ import {
   type RoomRecord,
 } from '../ledger/types';
 import { ImpactSummaryRows } from '../features/shared/LedgerRows.ios';
+import { useTimeFormat } from '../features/shared/timePreferences';
 import { type ActiveSheet, getErrorMessage, useStoreRevision } from '../features/shared/useLedgerData';
+import { FiniteTimePickerRow } from './FiniteTimeWheelPicker.ios';
 
 const PROJECT_UNSET = '__unset__';
 const PROJECT_NONE = '__none__';
@@ -343,6 +344,8 @@ export function EntrySheetContent({
   const [trackSession, setTrackSession] = useState(initialTrackSession);
   const [checkInTime, setCheckInTime] = useState(initialCheckInTime);
   const [checkOutTime, setCheckOutTime] = useState(initialCheckOutTime);
+  const [openTimePopover, setOpenTimePopover] = useState<'checkIn' | 'checkOut' | null>(null);
+  const [timeFormat] = useTimeFormat();
   const [occurredOn, setOccurredOn] = useState(initialDateStr);
   const [quantity, setQuantity] = useState(initialQuantity);
   const [merchant, setMerchant] = useState(initialMerchant);
@@ -624,21 +627,13 @@ export function EntrySheetContent({
     [customRoomName, trackSession],
   );
 
-  const checkInDate = useMemo(
-    () => timeStringToLocalDate(checkInTime, occurredOn),
-    [checkInTime, occurredOn],
-  );
-  const checkOutDate = useMemo(
-    () => timeStringToLocalDate(checkOutTime, occurredOn),
-    [checkOutTime, occurredOn],
-  );
   const sessionPreview = useMemo(
     () => computeRoomSessionDuration(checkInTime, checkOutTime),
     [checkInTime, checkOutTime],
   );
   const checkOutPreviewText = useMemo(
-    () => formatCheckOutPreview(checkInTime, checkOutTime),
-    [checkInTime, checkOutTime],
+    () => formatCheckOutPreview(checkInTime, checkOutTime, timeFormat),
+    [checkInTime, checkOutTime, timeFormat],
   );
 
   // Only refunds have a hard lower date bound (original purchase date).
@@ -1401,27 +1396,42 @@ export function EntrySheetContent({
                           isOn={trackSession}
                           onIsOnChange={val => {
                             setTrackSession(val);
+                            if (!val) {
+                              setOpenTimePopover(null);
+                            }
                             setValidationError(null);
                           }}
                         />
 
                         {trackSession ? (
                           <>
-                            <DatePicker
+                            <FiniteTimePickerRow
                               title="开房时间"
-                              selection={checkInDate}
-                              displayedComponents={['hourAndMinute']}
-                              onDateChange={d => {
-                                setCheckInTime(dateToTimeString(d));
+                              value={checkInTime}
+                              timeFormat={timeFormat}
+                              isOpen={openTimePopover === 'checkIn'}
+                              onOpenChange={open => {
+                                setOpenTimePopover(prev =>
+                                  open ? 'checkIn' : prev === 'checkIn' ? null : prev,
+                                );
+                              }}
+                              onChange={next => {
+                                setCheckInTime(next);
                                 setValidationError(null);
                               }}
                             />
-                            <DatePicker
+                            <FiniteTimePickerRow
                               title="离场时间"
-                              selection={checkOutDate}
-                              displayedComponents={['hourAndMinute']}
-                              onDateChange={d => {
-                                setCheckOutTime(dateToTimeString(d));
+                              value={checkOutTime}
+                              timeFormat={timeFormat}
+                              isOpen={openTimePopover === 'checkOut'}
+                              onOpenChange={open => {
+                                setOpenTimePopover(prev =>
+                                  open ? 'checkOut' : prev === 'checkOut' ? null : prev,
+                                );
+                              }}
+                              onChange={next => {
+                                setCheckOutTime(next);
                                 setValidationError(null);
                               }}
                             />

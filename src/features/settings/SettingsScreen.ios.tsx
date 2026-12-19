@@ -6,6 +6,7 @@ import {
   Group,
   LabeledContent,
   List,
+  Picker,
   ProgressView,
   Section,
   Text,
@@ -21,9 +22,11 @@ import {
   monospacedDigit,
   navigationBarTitleDisplayMode,
   navigationTitle,
+  pickerStyle,
   presentationDetents,
   presentationDragIndicator,
   refreshable,
+  tag,
   textSelection,
 } from '@expo/ui/swift-ui/modifiers';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -39,6 +42,7 @@ import { formatTimestampLocal } from '../../ledger/dates';
 import { formatCents } from '../../ledger/money';
 import { evaluateBackupReminder } from '../../ledger/rules';
 import { type BackupMeta, type LedgerOverview, type RoomRecord } from '../../ledger/types';
+import { useTimeFormat } from '../shared/timePreferences';
 import {
   getErrorMessage,
   type LedgerUiActions,
@@ -54,6 +58,7 @@ type SettingsScreenProps = {
 
 export function SettingsScreen({ store, actions, isActive = true }: SettingsScreenProps) {
   const revision = useStoreRevision(store);
+  const [timeFormat, setTimeFormat] = useTimeFormat();
   const [overview, setOverview] = useState<LedgerOverview | null>(null);
   const [rooms, setRooms] = useState<RoomRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -195,6 +200,18 @@ export function SettingsScreen({ store, actions, isActive = true }: SettingsScre
             systemImage="pencil.line"
             onPress={() => actions.openEditOpening(overview.ledger)}
           />
+          <Picker
+            label="时间制式"
+            selection={timeFormat}
+            onSelectionChange={val => {
+              if (val === '24h' || val === '12h') {
+                setTimeFormat(val);
+              }
+            }}
+            modifiers={[pickerStyle('menu')]}>
+            <Text modifiers={[tag('24h')]}>24 小时制（如 22:30）</Text>
+            <Text modifiers={[tag('12h')]}>12 小时制（如 下午 10:30）</Text>
+          </Picker>
           <LabeledContent label="界面外观">
             <Text modifiers={[foregroundStyle({ type: 'hierarchical', style: 'secondary' })]}>
               跟随系统

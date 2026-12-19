@@ -326,23 +326,94 @@ export function formatDurationMinutes(durationMinutes: number): string {
   return `${m}分钟`;
 }
 
-export function formatCheckOutPreview(checkInTime: string, checkOutTime: string): string {
+export type TimeFormatPreference = '24h' | '12h';
+export type Meridiem = 'am' | 'pm';
+
+export function isTimeFormatPreference(value: unknown): value is TimeFormatPreference {
+  return value === '24h' || value === '12h';
+}
+
+export function splitTime24(hhmm: string): { hour24: number; minute: number } {
+  const totalMinutes = parseTimeToMinutes(hhmm);
+  return {
+    hour24: Math.floor(totalMinutes / 60),
+    minute: totalMinutes % 60,
+  };
+}
+
+export function buildTime24(hour24: number, minute: number): string {
+  if (
+    !Number.isInteger(hour24) ||
+    hour24 < 0 ||
+    hour24 > 23 ||
+    !Number.isInteger(minute) ||
+    minute < 0 ||
+    minute > 59
+  ) {
+    throw new LedgerError('INVALID_INPUT', '时间超出有效范围（00:00-23:59）');
+  }
+  return `${String(hour24).padStart(2, '0')}:${String(minute).padStart(2, '0')}`;
+}
+
+export function time24To12(hhmm: string): {
+  period: Meridiem;
+  hour12: number;
+  minute: number;
+} {
+  const { hour24, minute } = splitTime24(hhmm);
+  const period: Meridiem = hour24 < 12 ? 'am' : 'pm';
+  const mod = hour24 % 12;
+  const hour12 = mod === 0 ? 12 : mod;
+  return { period, hour12, minute };
+}
+
+export function time12To24(period: Meridiem, hour12: number, minute: number): string {
+  if (!Number.isInteger(hour12) || hour12 < 1 || hour12 > 12) {
+    throw new LedgerError('INVALID_INPUT', '12小时制小时必须为 1 到 12');
+  }
+  const hour24 =
+    period === 'am' ? (hour12 === 12 ? 0 : hour12) : hour12 === 12 ? 12 : hour12 + 12;
+  return buildTime24(hour24, minute);
+}
+
+export function formatTimeDisplay(
+  hhmm: string,
+  timeFormat: TimeFormatPreference = '24h',
+): string {
+  const { hour24, minute } = splitTime24(hhmm);
+  const mm = String(minute).padStart(2, '0');
+  if (timeFormat === '24h') {
+    return `${String(hour24).padStart(2, '0')}:${mm}`;
+  }
+  const { period, hour12 } = time24To12(hhmm);
+  return `${period === 'am' ? '上午' : '下午'} ${hour12}:${mm}`;
+}
+
+export function formatCheckOutPreview(
+  checkInTime: string,
+  checkOutTime: string,
+  timeFormat: TimeFormatPreference = '24h',
+): string {
   const { durationMinutes, isCrossMidnight } = computeRoomSessionDuration(checkInTime, checkOutTime);
   const durationText = formatDurationMinutes(durationMinutes);
+  const endLabel = formatTimeDisplay(checkOutTime, timeFormat);
   return isCrossMidnight
-    ? `次日 ${checkOutTime} · 共 ${durationText}`
-    : `${checkOutTime} · 共 ${durationText}`;
+    ? `次日 ${endLabel} · 共 ${durationText}`
+    : `${endLabel} · 共 ${durationText}`;
 }
 
 export function formatRoomSessionRange(
   checkInTime: string,
   checkOutTime: string,
   durationMinutes?: number | null,
+  timeFormat: TimeFormatPreference = '24h',
 ): string {
   const computed = computeRoomSessionDuration(checkInTime, checkOutTime);
   const mins = durationMinutes ?? computed.durationMinutes;
   const durationText = formatDurationMinutes(mins);
+  const startLabel = formatTimeDisplay(checkInTime, timeFormat);
+  const endLabel = formatTimeDisplay(checkOutTime, timeFormat);
   return computed.isCrossMidnight
-    ? `${checkInTime}-次日 ${checkOutTime}（${durationText}）`
-    : `${checkInTime}-${checkOutTime}（${durationText}）`;
+    ? `${startLabel}-次日 ${endLabel}（${durationText}）`
+    : `${startLabel}-${endLabel}（${durationText}）`;
 }

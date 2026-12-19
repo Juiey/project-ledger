@@ -31,6 +31,12 @@ const {
   formatDurationMinutes,
   formatCheckOutPreview,
   formatRoomSessionRange,
+  isTimeFormatPreference,
+  splitTime24,
+  buildTime24,
+  time24To12,
+  time12To24,
+  formatTimeDisplay,
 } = loadModule('ledger/dates.js');
 
 const { PAYMENT_CHANNELS } = loadModule('ledger/types.js');
@@ -232,6 +238,45 @@ test('room session time validation, cross-midnight duration, and formatting matc
   assert.equal(formatRoomSessionRange('22:00', '02:30'), '22:00-次日 02:30（4小时30分）');
   assert.equal(formatRoomSessionRange('14:00', '18:30'), '14:00-18:30（4小时30分）');
   assert.equal(formatRoomSessionRange('09:00', '10:15', 75), '09:00-10:15（1小时15分）');
+
+  // 12h / 24h conversion and display formatting (lossless across all 24 hours)
+  assert.equal(isTimeFormatPreference('24h'), true);
+  assert.equal(isTimeFormatPreference('12h'), true);
+  assert.equal(isTimeFormatPreference('auto'), false);
+
+  for (let h = 0; h < 24; h += 1) {
+    for (const m of [0, 5, 30, 59]) {
+      const hhmm = buildTime24(h, m);
+      assert.deepEqual(splitTime24(hhmm), { hour24: h, minute: m });
+      const parts12 = time24To12(hhmm);
+      assert.equal(parts12.hour12 >= 1 && parts12.hour12 <= 12, true);
+      assert.equal(time12To24(parts12.period, parts12.hour12, parts12.minute), hhmm);
+    }
+  }
+  assert.deepEqual(time24To12('00:05'), { period: 'am', hour12: 12, minute: 5 });
+  assert.deepEqual(time24To12('12:00'), { period: 'pm', hour12: 12, minute: 0 });
+  assert.deepEqual(time24To12('22:30'), { period: 'pm', hour12: 10, minute: 30 });
+  assert.throws(() => buildTime24(24, 0), err => err.code === 'INVALID_INPUT');
+  assert.throws(() => buildTime24(10, 60), err => err.code === 'INVALID_INPUT');
+  assert.throws(() => time12To24('am', 0, 0), err => err.code === 'INVALID_INPUT');
+  assert.throws(() => time12To24('pm', 13, 0), err => err.code === 'INVALID_INPUT');
+
+  assert.equal(formatTimeDisplay('00:05', '24h'), '00:05');
+  assert.equal(formatTimeDisplay('00:05', '12h'), '上午 12:05');
+  assert.equal(formatTimeDisplay('09:15', '12h'), '上午 9:15');
+  assert.equal(formatTimeDisplay('12:00', '12h'), '下午 12:00');
+  assert.equal(formatTimeDisplay('22:30', '12h'), '下午 10:30');
+
+  assert.equal(formatCheckOutPreview('22:00', '02:30', '12h'), '次日 上午 2:30 · 共 4小时30分');
+  assert.equal(formatCheckOutPreview('14:00', '18:30', '12h'), '下午 6:30 · 共 4小时30分');
+  assert.equal(
+    formatRoomSessionRange('22:00', '02:30', null, '12h'),
+    '下午 10:00-次日 上午 2:30（4小时30分）',
+  );
+  assert.equal(
+    formatRoomSessionRange('09:00', '10:15', 75, '12h'),
+    '上午 9:00-上午 10:15（1小时15分）',
+  );
 
   assert.deepEqual(resolveDatePresetRange('today', '2026-12-14'), {
     startDate: '2026-12-14',
