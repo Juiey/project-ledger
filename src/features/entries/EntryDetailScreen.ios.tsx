@@ -30,14 +30,18 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { type LedgerStore } from '../../db/ledger-store';
 import { type CurrencyCode, DEFAULT_CURRENCY } from '../../ledger/currencies';
-import { getTodayDateString } from '../../ledger/dates';
+import { formatRoomSessionRange, getTodayDateString } from '../../ledger/dates';
 import {
   formatCashDelta,
   formatCents,
   formatEntryAmount,
   formatUnitPrice,
 } from '../../ledger/money';
-import { entryKindLabel } from '../../ledger/rules';
+import {
+  entryKindLabel,
+  formatRoomDisplayLabel,
+  paymentChannelLabel,
+} from '../../ledger/rules';
 import {
   type EntryDetail,
   type EntryListItem,
@@ -184,11 +188,23 @@ export function EntryDetailScreen({
   const deleteConfirmMessage = deletePreview
     ? [
         `删除后资金余额将变化 ${formatCashDelta(deletePreview.balanceDeltaCents, deletePreview.currency)}，变为 ${formatCents(deletePreview.projectedBalanceCents, deletePreview.currency)}。`,
-        ...deletePreview.affectedProjects.map(p =>
-          p.overBudgetCents > 0
-            ? `项目“${p.projectName}”预计超出预算 ${formatCents(p.overBudgetCents, deletePreview.currency)}。`
-            : `项目“${p.projectName}”预计剩余预算 ${formatCents(p.projectedRemainingCents, deletePreview.currency)}。`,
-        ),
+        ...deletePreview.affectedProjects.flatMap(p => {
+          const lines: string[] = [];
+          const costDeltaCents = p.projectedCostCents - p.currentCostCents;
+          if (costDeltaCents !== 0) {
+            lines.push(
+              p.overBudgetCents > 0
+                ? `项目“${p.projectName}”预计超出预算 ${formatCents(p.overBudgetCents, deletePreview.currency)}。`
+                : `项目“${p.projectName}”预计剩余预算 ${formatCents(p.projectedRemainingCents, deletePreview.currency)}。`,
+            );
+          }
+          if (p.incomeDeltaCents !== 0) {
+            lines.push(
+              `项目“${p.projectName}”预计累计收入变为 ${formatCents(p.projectedIncomeCents, deletePreview.currency)}，净盈亏变为 ${formatCashDelta(p.projectedNetProfitCents, deletePreview.currency)}。`,
+            );
+          }
+          return lines;
+        }),
         ...deletePreview.warnings.map(w => `提示：${w.message}`),
         '此操作不可撤销。',
       ].join('\n')
@@ -349,6 +365,43 @@ export function EntryDetailScreen({
                   ) : null}
                 </VStack>
               </LabeledContent>
+            </>
+          ) : null}
+
+          {detail.entry.kind === 'income' ? (
+            <>
+              <LabeledContent label="收款渠道">
+                <Text
+                  modifiers={[
+                    foregroundStyle(
+                      detail.entry.paymentChannel
+                        ? 'primary'
+                        : { type: 'hierarchical', style: 'secondary' },
+                    ),
+                  ]}>
+                  {detail.entry.paymentChannel
+                    ? paymentChannelLabel(detail.entry.paymentChannel)
+                    : '未指定'}
+                </Text>
+              </LabeledContent>
+              {detail.entry.roomName ? (
+                <LabeledContent label="房间号">
+                  <Text modifiers={[textSelection(true)]}>
+                    {formatRoomDisplayLabel(detail.entry.roomName)}
+                  </Text>
+                </LabeledContent>
+              ) : null}
+              {detail.entry.checkInTime && detail.entry.checkOutTime ? (
+                <LabeledContent label="包间时段">
+                  <Text modifiers={[monospacedDigit(), textSelection(true)]}>
+                    {formatRoomSessionRange(
+                      detail.entry.checkInTime,
+                      detail.entry.checkOutTime,
+                      detail.entry.durationMinutes,
+                    )}
+                  </Text>
+                </LabeledContent>
+              ) : null}
             </>
           ) : null}
 

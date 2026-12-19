@@ -62,6 +62,8 @@ function mergeProjectCache(
       existing.name !== item.name ||
       existing.budgetCents !== item.budgetCents ||
       existing.costCents !== item.costCents ||
+      existing.incomeCents !== item.incomeCents ||
+      existing.incomeCount !== item.incomeCount ||
       existing.archivedAt !== item.archivedAt ||
       existing.expenseCount !== item.expenseCount ||
       existing.updatedAt !== item.updatedAt
@@ -90,12 +92,19 @@ function mergeEntryCache(
       existing.title !== item.title ||
       existing.amountCents !== item.amountCents ||
       existing.refundedCents !== item.refundedCents ||
+      existing.projectId !== item.projectId ||
       existing.effectiveProjectId !== item.effectiveProjectId ||
       existing.effectiveProjectName !== item.effectiveProjectName ||
+      existing.effectiveProjectArchived !== item.effectiveProjectArchived ||
       existing.occurredOn !== item.occurredOn ||
       existing.originalCurrency !== item.originalCurrency ||
       existing.originalAmountCents !== item.originalAmountCents ||
       existing.exchangeRate !== item.exchangeRate ||
+      existing.paymentChannel !== item.paymentChannel ||
+      existing.roomName !== item.roomName ||
+      existing.checkInTime !== item.checkInTime ||
+      existing.checkOutTime !== item.checkOutTime ||
+      existing.durationMinutes !== item.durationMinutes ||
       existing.updatedAt !== item.updatedAt
     ) {
       changed = true;
@@ -303,6 +312,8 @@ export function LedgerTabs({ store, initialProjectId }: LedgerTabsProps) {
           scope: preset.scope,
           kind: preset.kind,
           datePreset: preset.datePreset,
+          paymentChannel: preset.paymentChannel,
+          roomName: preset.roomName,
         }));
         setActiveTab('entries');
       },

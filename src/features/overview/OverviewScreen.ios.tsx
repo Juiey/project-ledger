@@ -43,7 +43,7 @@ import {
   type LedgerOverview,
   type ProjectSummary,
 } from '../../ledger/types';
-import { EntryRow, FloatingAddButton, ProjectProgressRow } from '../shared/LedgerRows.ios';
+import { EntryRow, FloatingAddMenu, ProjectProgressRow } from '../shared/LedgerRows.ios';
 import {
   entryRoute,
   getErrorMessage,
@@ -438,10 +438,11 @@ export function OverviewScreen({
             )}
           </Section>
         </List>
-        <FloatingAddButton
+        <FloatingAddMenu
           label="记一笔"
-          accessibilityText="快速记一笔"
-          onPress={() => actions.openCreateEntry()}
+          accessibilityText="快速记收入或支出"
+          onPressIncome={() => actions.openCreateEntry({ initialKind: 'income' })}
+          onPressExpense={() => actions.openCreateEntry({ initialKind: 'expense' })}
         />
       </ZStack>
       {toolbarContent}

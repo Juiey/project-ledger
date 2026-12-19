@@ -215,7 +215,7 @@ export function ProjectsScreen({
             title={segment === 'active' ? '进行中' : '已归档'}
             footer={
               segment === 'archived' ? (
-                <Text>已归档项目仍保留在总账与历史中，可补记原单退款；新增支出前请先恢复项目。</Text>
+                <Text>已归档项目仍保留在总账与历史中，可补记原单退款；新增收支前请先恢复项目。</Text>
               ) : undefined
             }>
             {visibleProjects.map(project => {

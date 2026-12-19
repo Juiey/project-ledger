@@ -18,9 +18,36 @@ const {
 
 const { getSuggestedExchangeRate, getCurrencyMeta } = loadModule('ledger/currencies.js');
 
-const { isValidDateString, resolveDatePresetRange, formatDaySectionHeader } = loadModule(
-  'ledger/dates.js',
-);
+const {
+  isValidDateString,
+  resolveDatePresetRange,
+  formatDaySectionHeader,
+  isValidTimeString,
+  parseTimeToMinutes,
+  dateToTimeString,
+  timeStringToLocalDate,
+  subtractMinutesFromTimeString,
+  computeRoomSessionDuration,
+  formatDurationMinutes,
+  formatCheckOutPreview,
+  formatRoomSessionRange,
+} = loadModule('ledger/dates.js');
+
+const { PAYMENT_CHANNELS } = loadModule('ledger/types.js');
+
+const {
+  isPaymentChannel,
+  paymentChannelLabel,
+  isGroupBuyingChannel,
+  normalizePaymentChannel,
+  CHANNEL_COLOR_MAP,
+  normalizeRoomName,
+  normalizeRequiredRoomName,
+  formatRoomDisplayLabel,
+  generateRoomIncomeTitle,
+  resolveIncomeTitle,
+  normalizeRoomSessionFields,
+} = loadModule('ledger/rules.js');
 
 test('parseMoneyToCents parses valid integer and 1-2 decimal yuan inputs exactly', () => {
   assert.deepEqual(parseMoneyToCents('19'), { ok: true, cents: 1900 });
@@ -144,4 +171,139 @@ test('multi-currency formatting, exchange rate parsing, and exact BigInt convers
   assert.equal(getSuggestedExchangeRate('CNY', 'CNY'), '1');
   assert.equal(parseExchangeRate(getSuggestedExchangeRate('USD', 'CNY')).ok, true);
   assert.equal(parseExchangeRate(getSuggestedExchangeRate('JPY', 'USD')).ok, true);
+});
+
+test('room session time validation, cross-midnight duration, and formatting match spec', () => {
+  assert.equal(isValidTimeString('00:00'), true);
+  assert.equal(isValidTimeString('09:05'), true);
+  assert.equal(isValidTimeString('22:00'), true);
+  assert.equal(isValidTimeString('23:59'), true);
+  for (const bad of ['', '24:00', '9:00', '12:60', '-01:00', '12:00:00', 'ab:cd']) {
+    assert.equal(isValidTimeString(bad), false, `expected "${bad}" to be invalid`);
+  }
+
+  assert.equal(parseTimeToMinutes('00:00'), 0);
+  assert.equal(parseTimeToMinutes('02:30'), 150);
+  assert.equal(parseTimeToMinutes('22:00'), 1320);
+  assert.equal(parseTimeToMinutes('23:59'), 1439);
+  assert.throws(() => parseTimeToMinutes('25:00'), err => err.code === 'INVALID_INPUT');
+
+  assert.equal(subtractMinutesFromTimeString('02:30', 240), '22:30');
+  assert.equal(subtractMinutesFromTimeString('18:30', 240), '14:30');
+  assert.equal(subtractMinutesFromTimeString('00:00', 1), '23:59');
+
+  const localTime = timeStringToLocalDate('09:05', '2026-12-14');
+  assert.equal(localTime.getHours(), 9);
+  assert.equal(localTime.getMinutes(), 5);
+  assert.equal(dateToTimeString(localTime), '09:05');
+
+  assert.deepEqual(computeRoomSessionDuration('22:00', '02:30'), {
+    durationMinutes: 270,
+    isCrossMidnight: true,
+  });
+  assert.deepEqual(computeRoomSessionDuration('22:00', '22:00'), {
+    durationMinutes: 1440,
+    isCrossMidnight: true,
+  });
+  assert.deepEqual(computeRoomSessionDuration('14:00', '18:30'), {
+    durationMinutes: 270,
+    isCrossMidnight: false,
+  });
+  assert.deepEqual(computeRoomSessionDuration('09:00', '10:15'), {
+    durationMinutes: 75,
+    isCrossMidnight: false,
+  });
+  assert.deepEqual(computeRoomSessionDuration('23:59', '00:00'), {
+    durationMinutes: 1,
+    isCrossMidnight: true,
+  });
+
+  assert.equal(formatDurationMinutes(45), '45分钟');
+  assert.equal(formatDurationMinutes(60), '1小时');
+  assert.equal(formatDurationMinutes(240), '4小时');
+  assert.equal(formatDurationMinutes(270), '4小时30分');
+  assert.equal(formatDurationMinutes(75), '1小时15分');
+  assert.equal(formatDurationMinutes(1440), '24小时');
+
+  assert.equal(formatCheckOutPreview('22:00', '02:30'), '次日 02:30 · 共 4小时30分');
+  assert.equal(formatCheckOutPreview('14:00', '18:30'), '18:30 · 共 4小时30分');
+  assert.equal(formatCheckOutPreview('22:00', '22:00'), '次日 22:00 · 共 24小时');
+
+  assert.equal(formatRoomSessionRange('22:00', '02:30'), '22:00-次日 02:30（4小时30分）');
+  assert.equal(formatRoomSessionRange('14:00', '18:30'), '14:00-18:30（4小时30分）');
+  assert.equal(formatRoomSessionRange('09:00', '10:15', 75), '09:00-10:15（1小时15分）');
+
+  assert.deepEqual(resolveDatePresetRange('today', '2026-12-14'), {
+    startDate: '2026-12-14',
+    endDate: '2026-12-14',
+  });
+});
+
+test('payment channel validation, room labels, auto-generated room income titles, and session normalization', () => {
+  assert.deepEqual(PAYMENT_CHANNELS, ['cash', 'wechat', 'alipay', 'douyin', 'meituan']);
+  for (const ch of PAYMENT_CHANNELS) {
+    assert.equal(isPaymentChannel(ch), true);
+  }
+  assert.equal(isPaymentChannel('bank'), false);
+  assert.equal(isPaymentChannel(null), false);
+
+  assert.equal(paymentChannelLabel('cash'), '现金');
+  assert.equal(paymentChannelLabel('wechat'), '微信');
+  assert.equal(paymentChannelLabel('alipay'), '支付宝');
+  assert.equal(paymentChannelLabel('douyin'), '抖音团购');
+  assert.equal(paymentChannelLabel('meituan'), '美团');
+
+  assert.equal(isGroupBuyingChannel('douyin'), true);
+  assert.equal(isGroupBuyingChannel('meituan'), true);
+  assert.equal(isGroupBuyingChannel('wechat'), false);
+  assert.equal(isGroupBuyingChannel(null), false);
+
+  assert.equal(normalizePaymentChannel(null), null);
+  assert.equal(normalizePaymentChannel(undefined), null);
+  assert.equal(normalizePaymentChannel('wechat'), 'wechat');
+  assert.throws(() => normalizePaymentChannel('card'), err => err.code === 'INVALID_INPUT');
+
+  assert.equal(CHANNEL_COLOR_MAP.cash, 'teal');
+  assert.equal(CHANNEL_COLOR_MAP.wechat, 'green');
+  assert.equal(CHANNEL_COLOR_MAP.alipay, 'blue');
+  assert.equal(CHANNEL_COLOR_MAP.douyin, 'pink');
+  assert.equal(CHANNEL_COLOR_MAP.meituan, 'orange');
+
+  assert.equal(normalizeRoomName(null), null);
+  assert.equal(normalizeRoomName('   '), null);
+  assert.equal(normalizeRoomName('  888  '), '888');
+  assert.throws(() => normalizeRoomName('a'.repeat(31)), err => err.code === 'INVALID_INPUT');
+  assert.throws(() => normalizeRequiredRoomName('   '), err => err.code === 'INVALID_INPUT');
+  assert.equal(normalizeRequiredRoomName(' VIP1 '), 'VIP1');
+
+  assert.equal(formatRoomDisplayLabel('888'), '888房');
+  assert.equal(formatRoomDisplayLabel('VIP包'), 'VIP包');
+  assert.equal(generateRoomIncomeTitle('888'), '888房 · 房费');
+  assert.equal(generateRoomIncomeTitle('VIP包'), 'VIP包 · 房费');
+  assert.equal(generateRoomIncomeTitle('大室'), '大室 · 房费');
+  assert.equal(generateRoomIncomeTitle('1号桌'), '1号桌 · 房费');
+
+  assert.equal(resolveIncomeTitle('', '888'), '888房 · 房费');
+  assert.equal(resolveIncomeTitle('   ', 'VIP包'), 'VIP包 · 房费');
+  assert.equal(resolveIncomeTitle('包夜套餐', '888'), '包夜套餐');
+  assert.equal(resolveIncomeTitle('  茶水费  ', null), '茶水费');
+  assert.throws(() => resolveIncomeTitle('   ', null), err => err.code === 'INVALID_INPUT');
+
+  assert.deepEqual(normalizeRoomSessionFields({}), {
+    checkInTime: null,
+    checkOutTime: null,
+    durationMinutes: null,
+  });
+  assert.throws(
+    () => normalizeRoomSessionFields({ checkInTime: '22:00', checkOutTime: null }),
+    err => err.code === 'INVALID_INPUT',
+  );
+  assert.throws(
+    () => normalizeRoomSessionFields({ checkInTime: null, checkOutTime: '02:30' }),
+    err => err.code === 'INVALID_INPUT',
+  );
+  assert.deepEqual(
+    normalizeRoomSessionFields({ checkInTime: '22:00', checkOutTime: '02:30' }),
+    { checkInTime: '22:00', checkOutTime: '02:30', durationMinutes: 270 },
+  );
 });

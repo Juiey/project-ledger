@@ -3,6 +3,17 @@ import { type DatePreset } from './dates';
 
 export type EntryKind = 'expense' | 'income' | 'refund';
 
+export const PAYMENT_CHANNELS = ['cash', 'wechat', 'alipay', 'douyin', 'meituan'] as const;
+export type PaymentChannel = (typeof PAYMENT_CHANNELS)[number];
+
+export type RoomRecord = {
+  id: string;
+  name: string;
+  sortOrder: number;
+  createdAt: number;
+  updatedAt: number;
+};
+
 export type LedgerConfig = {
   id: 1;
   openingCents: number;
@@ -26,6 +37,11 @@ export type ProjectSummary = ProjectRecord & {
   usagePercent: number;
   progressValue: number;
   expenseCount: number;
+  incomeCents: number;
+  incomeCount: number;
+  netProfitCents: number;
+  paybackPercent: number;
+  paybackProgressValue: number;
   lastOccurredOn: string | null;
   lastActivityAt: number | null;
 };
@@ -49,6 +65,11 @@ export type EntryRecord = ForeignCurrencyFields & {
   occurredOn: string;
   createdAt: number;
   updatedAt: number;
+  paymentChannel: PaymentChannel | null;
+  roomName: string | null;
+  checkInTime: string | null;
+  checkOutTime: string | null;
+  durationMinutes: number | null;
 };
 
 export type EntryListItem = EntryRecord & {
@@ -57,6 +78,7 @@ export type EntryListItem = EntryRecord & {
   effectiveProjectArchived: boolean;
   cashDeltaCents: number;
   costDeltaCents: number;
+  incomeDeltaCents: number;
   refundedCents: number;
   netCostCents: number;
   refundCount: number;
@@ -100,6 +122,11 @@ export type ProjectImpact = {
   projectedRemainingCents: number;
   overBudgetCents: number;
   usagePercent: number;
+  currentIncomeCents: number;
+  projectedIncomeCents: number;
+  currentNetProfitCents: number;
+  projectedNetProfitCents: number;
+  incomeDeltaCents: number;
 };
 
 export type ImpactWarning = {
@@ -130,6 +157,9 @@ export type EntryFilter = {
   scope?: EntryScopeFilter;
   /** undefined = all entries, null = non-project only, string = specific project */
   projectId?: string | null;
+  paymentChannel?: PaymentChannel | 'all';
+  /** undefined = all rooms, null = non-room entries only, string = exact roomName */
+  roomName?: string | null;
   startDate?: string | null;
   endDate?: string | null;
 };
@@ -223,6 +253,37 @@ export type ExpenseAnalytics = {
   averageMonthCount: number;
 };
 
+export type RevenueChannelSummary = {
+  channel: PaymentChannel | null;
+  label: string;
+  incomeCents: number;
+  entryCount: number;
+  sharePercent: number;
+  colorToken: ExpenseSliceColorToken;
+};
+
+export type RevenueRoomSummary = {
+  roomName: string | null;
+  label: string;
+  incomeCents: number;
+  entryCount: number;
+  sessionCount: number;
+  totalDurationMinutes: number;
+};
+
+export type RevenueAnalytics = {
+  currency: CurrencyCode;
+  period: DatePreset;
+  startDate: string | null;
+  endDate: string | null;
+  totalIncomeCents: number;
+  incomeCount: number;
+  sessionCount: number;
+  totalDurationMinutes: number;
+  channels: RevenueChannelSummary[];
+  rooms: RevenueRoomSummary[];
+};
+
 export type BackupMeta = {
   lastExportedAt: string;
   lastExportedFileName: string;
@@ -250,6 +311,16 @@ export type UpdateProjectInput = {
   budgetCents: number;
 };
 
+export type CreateRoomInput = {
+  id?: string;
+  name: string;
+};
+
+export type UpdateRoomInput = {
+  id: string;
+  name: string;
+};
+
 export type OptionalForeignCurrencyInput = {
   originalCurrency?: CurrencyCode | null;
   originalAmountCents?: number | null;
@@ -273,6 +344,11 @@ export type SaveIncomeInput = OptionalForeignCurrencyInput & {
   id: string;
   title: string;
   amountCents: number;
+  projectId?: string | null;
+  paymentChannel?: PaymentChannel | null;
+  roomName?: string | null;
+  checkInTime?: string | null;
+  checkOutTime?: string | null;
   merchant?: string | null;
   note?: string | null;
   occurredOn: string;
@@ -294,12 +370,27 @@ export type UpdateEntryInput = OptionalForeignCurrencyInput & {
   title: string;
   amountCents: number;
   projectId?: string | null;
+  paymentChannel?: PaymentChannel | null;
+  roomName?: string | null;
+  checkInTime?: string | null;
+  checkOutTime?: string | null;
   quantity?: number;
   merchant?: string | null;
   note?: string | null;
   occurredOn: string;
   /** When true (for expense/income), moving occurredOn earlier than ledger.openedOn automatically pulls openedOn back. */
   autoExtendOpenedOn?: boolean;
+};
+
+export type BackupDocumentV3 = {
+  format: 'project-ledger-backup';
+  version: 3;
+  exportedAt: string;
+  currency: CurrencyCode;
+  ledger: LedgerConfig;
+  projects: ProjectRecord[];
+  rooms: RoomRecord[];
+  entries: EntryRecord[];
 };
 
 export type BackupDocumentV2 = {
@@ -316,7 +407,7 @@ export type BackupDocumentV2 = {
 export type BackupDocumentV1 = BackupDocumentV2;
 
 export type ValidatedBackupSummary = {
-  document: BackupDocumentV2;
+  document: BackupDocumentV3;
   currency: CurrencyCode;
   exportedAt: string;
   openedOn: string;
@@ -324,6 +415,7 @@ export type ValidatedBackupSummary = {
   projectCount: number;
   activeProjectCount: number;
   archivedProjectCount: number;
+  roomCount: number;
   entryCount: number;
   expectedBalanceCents: number;
   totalIncomeCents: number;

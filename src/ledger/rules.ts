@@ -1,9 +1,11 @@
 import { type CurrencyCode, DEFAULT_CURRENCY, isSupportedCurrency } from './currencies';
 import {
   compareDateStrings,
+  computeRoomSessionDuration,
   daysSinceTimestamp,
   formatRelativeBackupTime,
   isValidDateString,
+  isValidTimeString,
 } from './dates';
 import {
   assertValidCents,
@@ -23,6 +25,8 @@ import {
   type ImpactWarning,
   LedgerError,
   type OptionalForeignCurrencyInput,
+  PAYMENT_CHANNELS,
+  type PaymentChannel,
   type ProjectImpact,
   type ProjectSummary,
 } from './types';
@@ -168,6 +172,106 @@ export function entryKindLabel(kind: EntryKind): string {
   }
 }
 
+export const CHANNEL_COLOR_MAP: Record<PaymentChannel, ExpenseSliceColorToken> = {
+  cash: 'teal',
+  wechat: 'green',
+  alipay: 'blue',
+  douyin: 'pink',
+  meituan: 'orange',
+};
+
+export function isPaymentChannel(value: unknown): value is PaymentChannel {
+  return typeof value === 'string' && (PAYMENT_CHANNELS as readonly string[]).includes(value);
+}
+
+export function paymentChannelLabel(channel: PaymentChannel): string {
+  switch (channel) {
+    case 'cash':
+      return '现金';
+    case 'wechat':
+      return '微信';
+    case 'alipay':
+      return '支付宝';
+    case 'douyin':
+      return '抖音团购';
+    case 'meituan':
+      return '美团';
+  }
+}
+
+export function isGroupBuyingChannel(channel: PaymentChannel | null | undefined): boolean {
+  return channel === 'douyin' || channel === 'meituan';
+}
+
+export function normalizePaymentChannel(raw: unknown): PaymentChannel | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  if (isPaymentChannel(raw)) {
+    return raw;
+  }
+  throw new LedgerError('INVALID_INPUT', '不支持的收款渠道');
+}
+
+export function normalizeRoomName(raw: string | null | undefined): string | null {
+  return normalizeOptionalText(raw, '房间名称', 30);
+}
+
+export function normalizeRequiredRoomName(raw: string): string {
+  return normalizeRequiredText(raw, '房间名称', 30);
+}
+
+export function formatRoomDisplayLabel(roomName: string): string {
+  const trimmed = roomName.trim();
+  return /[房包室厅桌台]$/.test(trimmed) ? trimmed : `${trimmed}房`;
+}
+
+export function generateRoomIncomeTitle(roomName: string): string {
+  return `${formatRoomDisplayLabel(roomName)} · 房费`;
+}
+
+export function resolveIncomeTitle(rawTitle: string, roomName: string | null): string {
+  const trimmed = rawTitle.trim();
+  if (trimmed.length > 0) {
+    return normalizeRequiredText(trimmed, '收入来源', 80);
+  }
+  if (roomName !== null) {
+    return generateRoomIncomeTitle(roomName);
+  }
+  throw new LedgerError('INVALID_INPUT', '请填写收入来源');
+}
+
+export function normalizeRoomSessionFields(input: {
+  checkInTime?: string | null;
+  checkOutTime?: string | null;
+}): {
+  checkInTime: string | null;
+  checkOutTime: string | null;
+  durationMinutes: number | null;
+} {
+  const rawIn = input.checkInTime?.trim() ?? '';
+  const rawOut = input.checkOutTime?.trim() ?? '';
+  if (rawIn.length === 0 && rawOut.length === 0) {
+    return {
+      checkInTime: null,
+      checkOutTime: null,
+      durationMinutes: null,
+    };
+  }
+  if (rawIn.length === 0 || rawOut.length === 0) {
+    throw new LedgerError('INVALID_INPUT', '请同时填写开房时间与离场时间');
+  }
+  if (!isValidTimeString(rawIn) || !isValidTimeString(rawOut)) {
+    throw new LedgerError('INVALID_INPUT', '时间格式无效，请使用 HH:mm');
+  }
+  const { durationMinutes } = computeRoomSessionDuration(rawIn, rawOut);
+  return {
+    checkInTime: rawIn,
+    checkOutTime: rawOut,
+    durationMinutes,
+  };
+}
+
 /**
  * Sorts active projects for the Overview screen:
  * 1. Over-budget projects first (largest overrun first)
@@ -222,6 +326,8 @@ export function buildImpactPreview(params: {
     budgetCents: number;
     currentCostCents: number;
     costDeltaCents: number;
+    currentIncomeCents?: number;
+    incomeDeltaCents?: number;
   }>;
 }): ImpactPreview {
   const currency = params.currency ?? DEFAULT_CURRENCY;
@@ -234,6 +340,12 @@ export function buildImpactPreview(params: {
     const projectedRemainingCents = change.budgetCents - projectedCostCents;
     const overBudgetCents = projectedRemainingCents < 0 ? -projectedRemainingCents : 0;
     const usagePercent = computeUsagePercent(projectedCostCents, change.budgetCents);
+
+    const currentIncomeCents = change.currentIncomeCents ?? 0;
+    const incomeDeltaCents = change.incomeDeltaCents ?? 0;
+    const projectedIncomeCents = currentIncomeCents + incomeDeltaCents;
+    const currentNetProfitCents = currentIncomeCents - change.currentCostCents;
+    const projectedNetProfitCents = projectedIncomeCents - projectedCostCents;
 
     if (change.costDeltaCents > 0 && overBudgetCents > 0) {
       warnings.push({
@@ -254,6 +366,11 @@ export function buildImpactPreview(params: {
       projectedRemainingCents,
       overBudgetCents,
       usagePercent,
+      currentIncomeCents,
+      projectedIncomeCents,
+      currentNetProfitCents,
+      projectedNetProfitCents,
+      incomeDeltaCents,
     };
   });
 

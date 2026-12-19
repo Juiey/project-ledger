@@ -7,15 +7,21 @@ import {
   normalizeCurrencyCode,
   normalizeForeignCurrencyFields,
   normalizeOptionalText,
+  normalizePaymentChannel,
   normalizeQuantity,
+  normalizeRequiredRoomName,
   normalizeRequiredText,
+  normalizeRoomName,
+  normalizeRoomSessionFields,
+  resolveIncomeTitle,
   validateOccurredOn,
   validateOpeningDate,
   validateProjectFields,
 } from '../ledger/rules';
 import {
-  type BackupDocumentV2,
+  type BackupDocumentV3,
   type CreateProjectInput,
+  type CreateRoomInput,
   type EntryDetail,
   type EntryFilter,
   type EntryKind,
@@ -28,12 +34,16 @@ import {
   type LedgerConfig,
   LedgerError,
   type LedgerOverview,
+  type PaymentChannel,
   type ProjectSummary,
+  type RevenueAnalytics,
+  type RoomRecord,
   type SaveExpenseInput,
   type SaveIncomeInput,
   type SaveRefundInput,
   type UpdateEntryInput,
   type UpdateProjectInput,
+  type UpdateRoomInput,
 } from '../ledger/types';
 import { migrateDatabase } from './migrate';
 import {
@@ -46,9 +56,12 @@ import {
   getLedgerConfig,
   getLedgerOverview,
   getProjectSummary,
+  getRevenueAnalytics,
   listProjectExpenses,
   listProjectSummaries,
   listProjectTimelineEntries,
+  listRooms,
+  listUsedRoomNames,
   queryFilteredEntries,
 } from './queries';
 import { type SqlConnection } from './sqlite';
@@ -73,6 +86,19 @@ type RawEntryRow = {
   original_currency: string | null;
   original_amount_cents: number | null;
   exchange_rate: string | null;
+  payment_channel: string | null;
+  room_name: string | null;
+  check_in_time: string | null;
+  check_out_time: string | null;
+  duration_minutes: number | null;
+  created_at: number;
+  updated_at: number;
+};
+
+type RawRoomRow = {
+  id: string;
+  name: string;
+  sort_order: number;
   created_at: number;
   updated_at: number;
 };
@@ -223,7 +249,19 @@ export class LedgerStore {
     return this.enqueue(() => getExpenseAnalytics(this.conn, period, this.getToday()));
   }
 
-  async exportBackupDocument(): Promise<BackupDocumentV2> {
+  async getRevenueAnalytics(period: DatePreset = 'thisMonth'): Promise<RevenueAnalytics | null> {
+    return this.enqueue(() => getRevenueAnalytics(this.conn, period, this.getToday()));
+  }
+
+  async listRooms(): Promise<RoomRecord[]> {
+    return this.enqueue(() => listRooms(this.conn));
+  }
+
+  async listUsedRoomNames(): Promise<string[]> {
+    return this.enqueue(() => listUsedRoomNames(this.conn));
+  }
+
+  async exportBackupDocument(): Promise<BackupDocumentV3> {
     return this.enqueue(async () => {
       const raw = await exportRawLedgerData(this.conn);
       if (!raw.ledger) {
@@ -231,11 +269,12 @@ export class LedgerStore {
       }
       return {
         format: 'project-ledger-backup',
-        version: 2,
+        version: 3,
         exportedAt: new Date(this.nowMs()).toISOString(),
         currency: raw.ledger.currency,
         ledger: raw.ledger,
         projects: raw.projects,
+        rooms: raw.rooms,
         entries: raw.entries,
       };
     });
@@ -455,6 +494,187 @@ export class LedgerStore {
     return summary;
   }
 
+  // ---- Rooms ----
+
+  async createRoom(input: CreateRoomInput): Promise<RoomRecord> {
+    const name = normalizeRequiredRoomName(input.name);
+    const id = input.id?.trim() || this.generateId();
+
+    const result = await this.enqueue(async () => {
+      let createdNew = false;
+
+      await this.conn.withTransactionAsync(async () => {
+        await this.requireLedger();
+        const existingById = await this.conn.getFirstAsync<RawRoomRow>(
+          'SELECT id, name, sort_order, created_at, updated_at FROM rooms WHERE id = ?;',
+          [id],
+        );
+        if (existingById) {
+          if (existingById.name === name) {
+            return;
+          }
+          throw new LedgerError('CONFLICT', '存在相同编号但名称不同的房间记录，请重试');
+        }
+
+        const existingByName = await this.conn.getFirstAsync<{ id: string }>(
+          'SELECT id FROM rooms WHERE name = ?;',
+          [name],
+        );
+        if (existingByName) {
+          throw new LedgerError('CONFLICT', `房间“${name}”已存在`);
+        }
+
+        const orderRow = await this.conn.getFirstAsync<{ next_order: number }>(
+          'SELECT COALESCE(MAX(sort_order), -1) + 1 AS next_order FROM rooms;',
+        );
+        const sortOrder = orderRow?.next_order ?? 0;
+        const now = this.nowMs();
+        await this.conn.runAsync(
+          `INSERT INTO rooms (id, name, sort_order, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?);`,
+          [id, name, sortOrder, now, now],
+        );
+        createdNew = true;
+        await this.verifyConsistency();
+      });
+
+      const saved = await this.conn.getFirstAsync<RawRoomRow>(
+        'SELECT id, name, sort_order, created_at, updated_at FROM rooms WHERE id = ?;',
+        [id],
+      );
+      if (!saved) {
+        throw new LedgerError('CONSISTENCY_ERROR', '房间保存后读取失败');
+      }
+      const room: RoomRecord = {
+        id: saved.id,
+        name: saved.name,
+        sortOrder: saved.sort_order,
+        createdAt: saved.created_at,
+        updatedAt: saved.updated_at,
+      };
+      return { room, createdNew };
+    });
+
+    if (result.createdNew) {
+      this.bumpRevision();
+    }
+    return result.room;
+  }
+
+  async updateRoom(input: UpdateRoomInput): Promise<RoomRecord> {
+    const id = normalizeRequiredText(input.id, '房间编号', 64);
+    const name = normalizeRequiredRoomName(input.name);
+
+    const room = await this.enqueue(async () => {
+      await this.conn.withTransactionAsync(async () => {
+        await this.requireLedger();
+        const existing = await this.conn.getFirstAsync<RawRoomRow>(
+          'SELECT id, name, sort_order, created_at, updated_at FROM rooms WHERE id = ?;',
+          [id],
+        );
+        if (!existing) {
+          throw new LedgerError('NOT_FOUND', '房间不存在或已被移除');
+        }
+        const duplicate = await this.conn.getFirstAsync<{ id: string }>(
+          'SELECT id FROM rooms WHERE name = ? AND id <> ?;',
+          [name, id],
+        );
+        if (duplicate) {
+          throw new LedgerError('CONFLICT', `房间“${name}”已存在`);
+        }
+
+        await this.conn.runAsync(
+          'UPDATE rooms SET name = ?, updated_at = ? WHERE id = ?;',
+          [name, this.nowMs(), id],
+        );
+        await this.verifyConsistency();
+      });
+
+      const updated = await this.conn.getFirstAsync<RawRoomRow>(
+        'SELECT id, name, sort_order, created_at, updated_at FROM rooms WHERE id = ?;',
+        [id],
+      );
+      if (!updated) {
+        throw new LedgerError('CONSISTENCY_ERROR', '房间更新后读取失败');
+      }
+      return {
+        id: updated.id,
+        name: updated.name,
+        sortOrder: updated.sort_order,
+        createdAt: updated.created_at,
+        updatedAt: updated.updated_at,
+      };
+    });
+
+    this.bumpRevision();
+    return room;
+  }
+
+  async deleteRoom(roomId: string): Promise<void> {
+    await this.enqueue(async () => {
+      await this.conn.withTransactionAsync(async () => {
+        await this.requireLedger();
+        const existing = await this.conn.getFirstAsync<{ id: string }>(
+          'SELECT id FROM rooms WHERE id = ?;',
+          [roomId],
+        );
+        if (!existing) {
+          throw new LedgerError('NOT_FOUND', '房间不存在或已被移除');
+        }
+        await this.conn.runAsync('DELETE FROM rooms WHERE id = ?;', [roomId]);
+
+        const remaining = await listRooms(this.conn);
+        const now = this.nowMs();
+        for (let i = 0; i < remaining.length; i += 1) {
+          if (remaining[i].sortOrder !== i) {
+            await this.conn.runAsync(
+              'UPDATE rooms SET sort_order = ?, updated_at = ? WHERE id = ?;',
+              [i, now, remaining[i].id],
+            );
+          }
+        }
+        await this.verifyConsistency();
+      });
+    });
+    this.bumpRevision();
+  }
+
+  async reorderRooms(orderedIds: string[]): Promise<RoomRecord[]> {
+    const rooms = await this.enqueue(async () => {
+      await this.conn.withTransactionAsync(async () => {
+        await this.requireLedger();
+        const existingRooms = await listRooms(this.conn);
+        const uniqueIds = new Set(orderedIds);
+        if (uniqueIds.size !== orderedIds.length) {
+          throw new LedgerError('INVALID_INPUT', '房间排序列表包含重复编号');
+        }
+        if (orderedIds.length !== existingRooms.length) {
+          throw new LedgerError('INVALID_INPUT', '房间排序列表与当前房间数量不一致');
+        }
+        const existingIdSet = new Set(existingRooms.map(r => r.id));
+        for (const roomId of orderedIds) {
+          if (!existingIdSet.has(roomId)) {
+            throw new LedgerError('INVALID_INPUT', '房间排序列表包含不存在的房间编号');
+          }
+        }
+
+        const now = this.nowMs();
+        for (let i = 0; i < orderedIds.length; i += 1) {
+          await this.conn.runAsync(
+            'UPDATE rooms SET sort_order = ?, updated_at = ? WHERE id = ?;',
+            [i, now, orderedIds[i]],
+          );
+        }
+        await this.verifyConsistency();
+      });
+
+      return listRooms(this.conn);
+    });
+
+    this.bumpRevision();
+    return rooms;
+  }
+
   // ---- Expense / Income / Refund Previews & Saves ----
 
   private resolveEffectiveOpenedOn(
@@ -505,6 +725,8 @@ export class LedgerStore {
           budgetCents: project.budgetCents,
           currentCostCents: project.costCents,
           costDeltaCents: input.amountCents,
+          currentIncomeCents: project.incomeCents,
+          incomeDeltaCents: 0,
         });
       }
 
@@ -638,6 +860,9 @@ export class LedgerStore {
         currency: summary.ledger.currency,
       });
       normalizeForeignCurrencyFields(summary.ledger.currency, input);
+      normalizePaymentChannel(input.paymentChannel);
+      normalizeRoomName(input.roomName);
+      normalizeRoomSessionFields(input);
       const effectiveOpenedOn = this.resolveEffectiveOpenedOn(
         summary.ledger.openedOn,
         input.occurredOn,
@@ -645,18 +870,43 @@ export class LedgerStore {
       );
       validateOccurredOn(input.occurredOn, effectiveOpenedOn, this.getToday());
 
+      const projectChanges = [];
+      const projectId = input.projectId ?? null;
+      if (projectId !== null) {
+        const project = await getProjectSummary(this.conn, projectId);
+        if (!project) {
+          throw new LedgerError('NOT_FOUND', '所选项目不存在');
+        }
+        if (project.archivedAt !== null) {
+          throw new LedgerError('PROJECT_ARCHIVED', '已归档项目不能新增收入，请先恢复该项目');
+        }
+        projectChanges.push({
+          projectId: project.id,
+          projectName: project.name,
+          budgetCents: project.budgetCents,
+          currentCostCents: project.costCents,
+          costDeltaCents: 0,
+          currentIncomeCents: project.incomeCents,
+          incomeDeltaCents: input.amountCents,
+        });
+      }
+
       return buildImpactPreview({
         currency: summary.ledger.currency,
         currentBalanceCents: summary.balanceCents,
         balanceDeltaCents: input.amountCents,
-        projectChanges: [],
+        projectChanges,
       });
     });
   }
 
   async saveIncome(input: SaveIncomeInput): Promise<EntryListItem> {
     const id = normalizeRequiredText(input.id, '记录编号', 64);
-    const title = normalizeRequiredText(input.title, '收入来源', 80);
+    const projectId = input.projectId ?? null;
+    const paymentChannel = normalizePaymentChannel(input.paymentChannel);
+    const roomName = normalizeRoomName(input.roomName);
+    const session = normalizeRoomSessionFields(input);
+    const title = resolveIncomeTitle(input.title, roomName);
     assertValidCents(input.amountCents, { allowZero: false, label: '实收金额' });
     const merchant = normalizeOptionalText(input.merchant, '付款方', 60);
     const note = normalizeOptionalText(input.note, '备注', 200);
@@ -693,16 +943,35 @@ export class LedgerStore {
             existing.kind === 'income' &&
             existing.title === title &&
             existing.amount_cents === input.amountCents &&
+            existing.project_id === projectId &&
             existing.merchant === merchant &&
             existing.note === note &&
             existing.occurred_on === input.occurredOn &&
             existing.original_currency === foreign.originalCurrency &&
             existing.original_amount_cents === foreign.originalAmountCents &&
-            existing.exchange_rate === foreign.exchangeRate
+            existing.exchange_rate === foreign.exchangeRate &&
+            existing.payment_channel === paymentChannel &&
+            existing.room_name === roomName &&
+            existing.check_in_time === session.checkInTime &&
+            existing.check_out_time === session.checkOutTime &&
+            existing.duration_minutes === session.durationMinutes
           ) {
             return;
           }
           throw new LedgerError('CONFLICT', '该收入请求已存在但内容不一致，请刷新后重试');
+        }
+
+        if (projectId !== null) {
+          const project = await this.conn.getFirstAsync<RawProjectRow>(
+            'SELECT id, name, budget_cents, archived_at, created_at, updated_at FROM projects WHERE id = ?;',
+            [projectId],
+          );
+          if (!project) {
+            throw new LedgerError('NOT_FOUND', '所选项目不存在');
+          }
+          if (project.archived_at !== null) {
+            throw new LedgerError('PROJECT_ARCHIVED', '已归档项目不能新增收入，请先恢复该项目');
+          }
         }
 
         const now = this.nowMs();
@@ -711,18 +980,25 @@ export class LedgerStore {
              id, kind, title, amount_cents, project_id, refund_of,
              quantity, merchant, note, occurred_on,
              original_currency, original_amount_cents, exchange_rate,
+             payment_channel, room_name, check_in_time, check_out_time, duration_minutes,
              created_at, updated_at
-           ) VALUES (?, 'income', ?, ?, NULL, NULL, 1, ?, ?, ?, ?, ?, ?, ?, ?);`,
+           ) VALUES (?, 'income', ?, ?, ?, NULL, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
           [
             id,
             title,
             input.amountCents,
+            projectId,
             merchant,
             note,
             input.occurredOn,
             foreign.originalCurrency,
             foreign.originalAmountCents,
             foreign.exchangeRate,
+            paymentChannel,
+            roomName,
+            session.checkInTime,
+            session.checkOutTime,
+            session.durationMinutes,
             now,
             now,
           ],
@@ -785,6 +1061,8 @@ export class LedgerStore {
             budgetCents: project.budgetCents,
             currentCostCents: project.costCents,
             costDeltaCents: -input.amountCents,
+            currentIncomeCents: project.incomeCents,
+            incomeDeltaCents: 0,
           });
         }
       }
@@ -916,6 +1194,11 @@ export class LedgerStore {
     resolvedNote: string | null;
     resolvedTitle: string;
     resolvedForeign: ForeignCurrencyFields;
+    resolvedPaymentChannel: PaymentChannel | null;
+    resolvedRoomName: string | null;
+    resolvedCheckInTime: string | null;
+    resolvedCheckOutTime: string | null;
+    resolvedDurationMinutes: number | null;
     nextOpenedOn: string | null;
   }> {
     const summary = await getCashSummary(this.conn);
@@ -931,13 +1214,6 @@ export class LedgerStore {
       throw new LedgerError('NOT_FOUND', '流水记录不存在或已被删除');
     }
 
-    const label =
-      existing.kind === 'expense'
-        ? '物品或费用名称'
-        : existing.kind === 'income'
-          ? '收入来源'
-          : '退款说明';
-    const resolvedTitle = normalizeRequiredText(input.title, label, 80);
     assertValidCents(input.amountCents, {
       allowZero: false,
       label: '金额',
@@ -976,7 +1252,13 @@ export class LedgerStore {
     const resolvedQuantity =
       existing.kind === 'expense' ? normalizeQuantity(input.quantity) : 1;
 
+    let resolvedTitle = '';
     let resolvedProjectId: string | null = null;
+    let resolvedPaymentChannel: PaymentChannel | null = null;
+    let resolvedRoomName: string | null = null;
+    let resolvedCheckInTime: string | null = null;
+    let resolvedCheckOutTime: string | null = null;
+    let resolvedDurationMinutes: number | null = null;
     let balanceDeltaCents = 0;
     const projectChanges: Array<{
       projectId: string;
@@ -984,9 +1266,12 @@ export class LedgerStore {
       budgetCents: number;
       currentCostCents: number;
       costDeltaCents: number;
+      currentIncomeCents?: number;
+      incomeDeltaCents?: number;
     }> = [];
 
     if (existing.kind === 'expense') {
+      resolvedTitle = normalizeRequiredText(input.title, '物品或费用名称', 80);
       resolvedProjectId = input.projectId !== undefined ? input.projectId : existing.project_id;
 
       const refundStats = await this.conn.getFirstAsync<{
@@ -1040,6 +1325,8 @@ export class LedgerStore {
               budgetCents: p.budgetCents,
               currentCostCents: p.costCents,
               costDeltaCents: input.amountCents - existing.amount_cents,
+              currentIncomeCents: p.incomeCents,
+              incomeDeltaCents: 0,
             });
           }
         }
@@ -1057,6 +1344,8 @@ export class LedgerStore {
               budgetCents: oldProj.budgetCents,
               currentCostCents: oldProj.costCents,
               costDeltaCents: -oldNetCost,
+              currentIncomeCents: oldProj.incomeCents,
+              incomeDeltaCents: 0,
             });
           }
         }
@@ -1069,14 +1358,98 @@ export class LedgerStore {
               budgetCents: newProj.budgetCents,
               currentCostCents: newProj.costCents,
               costDeltaCents: newNetCost,
+              currentIncomeCents: newProj.incomeCents,
+              incomeDeltaCents: 0,
             });
           }
         }
       }
     } else if (existing.kind === 'income') {
+      resolvedProjectId = input.projectId !== undefined ? input.projectId : existing.project_id;
+      resolvedPaymentChannel =
+        input.paymentChannel !== undefined
+          ? normalizePaymentChannel(input.paymentChannel)
+          : (existing.payment_channel as PaymentChannel | null);
+      resolvedRoomName =
+        input.roomName !== undefined
+          ? normalizeRoomName(input.roomName)
+          : existing.room_name;
+      const rawCheckIn =
+        input.checkInTime !== undefined ? input.checkInTime : existing.check_in_time;
+      const rawCheckOut =
+        input.checkOutTime !== undefined ? input.checkOutTime : existing.check_out_time;
+      const session = normalizeRoomSessionFields({
+        checkInTime: rawCheckIn,
+        checkOutTime: rawCheckOut,
+      });
+      resolvedCheckInTime = session.checkInTime;
+      resolvedCheckOutTime = session.checkOutTime;
+      resolvedDurationMinutes = session.durationMinutes;
+      resolvedTitle = resolveIncomeTitle(input.title, resolvedRoomName);
+
+      if (resolvedProjectId !== null) {
+        const targetProject = await getProjectSummary(this.conn, resolvedProjectId);
+        if (!targetProject) {
+          throw new LedgerError('NOT_FOUND', '目标项目不存在');
+        }
+        if (targetProject.archivedAt !== null && resolvedProjectId !== existing.project_id) {
+          throw new LedgerError('PROJECT_ARCHIVED', '不能将收入移入已归档项目，请先恢复该项目');
+        }
+      }
+
       balanceDeltaCents = input.amountCents - existing.amount_cents;
+
+      const oldProjectId = existing.project_id;
+      const newProjectId = resolvedProjectId;
+
+      if (oldProjectId === newProjectId) {
+        if (newProjectId !== null) {
+          const p = await getProjectSummary(this.conn, newProjectId);
+          if (p) {
+            projectChanges.push({
+              projectId: p.id,
+              projectName: p.name,
+              budgetCents: p.budgetCents,
+              currentCostCents: p.costCents,
+              costDeltaCents: 0,
+              currentIncomeCents: p.incomeCents,
+              incomeDeltaCents: input.amountCents - existing.amount_cents,
+            });
+          }
+        }
+      } else {
+        if (oldProjectId !== null) {
+          const oldProj = await getProjectSummary(this.conn, oldProjectId);
+          if (oldProj) {
+            projectChanges.push({
+              projectId: oldProj.id,
+              projectName: oldProj.name,
+              budgetCents: oldProj.budgetCents,
+              currentCostCents: oldProj.costCents,
+              costDeltaCents: 0,
+              currentIncomeCents: oldProj.incomeCents,
+              incomeDeltaCents: -existing.amount_cents,
+            });
+          }
+        }
+        if (newProjectId !== null) {
+          const newProj = await getProjectSummary(this.conn, newProjectId);
+          if (newProj) {
+            projectChanges.push({
+              projectId: newProj.id,
+              projectName: newProj.name,
+              budgetCents: newProj.budgetCents,
+              currentCostCents: newProj.costCents,
+              costDeltaCents: 0,
+              currentIncomeCents: newProj.incomeCents,
+              incomeDeltaCents: input.amountCents,
+            });
+          }
+        }
+      }
     } else {
       // refund
+      resolvedTitle = normalizeRequiredText(input.title, '退款说明', 80);
       const original = existing.refund_of
         ? await this.conn.getFirstAsync<RawEntryRow>('SELECT * FROM entries WHERE id = ?;', [
             existing.refund_of,
@@ -1117,6 +1490,8 @@ export class LedgerStore {
             budgetCents: proj.budgetCents,
             currentCostCents: proj.costCents,
             costDeltaCents: existing.amount_cents - input.amountCents,
+            currentIncomeCents: proj.incomeCents,
+            incomeDeltaCents: 0,
           });
         }
       }
@@ -1138,6 +1513,11 @@ export class LedgerStore {
       resolvedNote,
       resolvedTitle,
       resolvedForeign,
+      resolvedPaymentChannel,
+      resolvedRoomName,
+      resolvedCheckInTime,
+      resolvedCheckOutTime,
+      resolvedDurationMinutes,
       nextOpenedOn:
         effectiveOpenedOn !== summary.ledger.openedOn ? effectiveOpenedOn : null,
     };
@@ -1165,6 +1545,7 @@ export class LedgerStore {
            SET title = ?, amount_cents = ?, project_id = ?, quantity = ?,
                merchant = ?, note = ?, occurred_on = ?,
                original_currency = ?, original_amount_cents = ?, exchange_rate = ?,
+               payment_channel = ?, room_name = ?, check_in_time = ?, check_out_time = ?, duration_minutes = ?,
                updated_at = ?
            WHERE id = ?;`,
           [
@@ -1178,6 +1559,11 @@ export class LedgerStore {
             computed.resolvedForeign.originalCurrency,
             computed.resolvedForeign.originalAmountCents,
             computed.resolvedForeign.exchangeRate,
+            computed.resolvedPaymentChannel,
+            computed.resolvedRoomName,
+            computed.resolvedCheckInTime,
+            computed.resolvedCheckOutTime,
+            computed.resolvedDurationMinutes,
             now,
             input.id,
           ],
@@ -1218,7 +1604,10 @@ export class LedgerStore {
 
     const balanceDeltaCents = -existing.cashDeltaCents;
     const projectChanges = [];
-    if (existing.effectiveProjectId !== null && existing.costDeltaCents !== 0) {
+    if (
+      existing.effectiveProjectId !== null &&
+      (existing.costDeltaCents !== 0 || existing.incomeDeltaCents !== 0)
+    ) {
       const proj = await getProjectSummary(this.conn, existing.effectiveProjectId);
       if (proj) {
         projectChanges.push({
@@ -1227,6 +1616,8 @@ export class LedgerStore {
           budgetCents: proj.budgetCents,
           currentCostCents: proj.costCents,
           costDeltaCents: -existing.costDeltaCents,
+          currentIncomeCents: proj.incomeCents,
+          incomeDeltaCents: -existing.incomeDeltaCents,
         });
       }
     }
@@ -1266,10 +1657,11 @@ export class LedgerStore {
 
     const overview = await this.enqueue(async () => {
       await this.conn.withTransactionAsync(async () => {
-        // Delete in FK-safe order: refunds -> remaining entries -> projects -> ledger
+        // Delete in FK-safe order: refunds -> remaining entries -> projects -> rooms -> ledger
         await this.conn.runAsync("DELETE FROM entries WHERE kind = 'refund';");
         await this.conn.runAsync('DELETE FROM entries;');
         await this.conn.runAsync('DELETE FROM projects;');
+        await this.conn.runAsync('DELETE FROM rooms;');
         await this.conn.runAsync('DELETE FROM ledger;');
 
         await this.conn.runAsync(
@@ -1286,6 +1678,14 @@ export class LedgerStore {
           );
         }
 
+        for (const r of doc.rooms) {
+          await this.conn.runAsync(
+            `INSERT INTO rooms (id, name, sort_order, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?);`,
+            [r.id, r.name, r.sortOrder, r.createdAt, r.updatedAt],
+          );
+        }
+
         // Insert non-refund entries first so refund foreign keys always resolve
         const nonRefunds = doc.entries.filter(e => e.kind !== 'refund');
         const refunds = doc.entries.filter(e => e.kind === 'refund');
@@ -1296,8 +1696,9 @@ export class LedgerStore {
                id, kind, title, amount_cents, project_id, refund_of,
                quantity, merchant, note, occurred_on,
                original_currency, original_amount_cents, exchange_rate,
+               payment_channel, room_name, check_in_time, check_out_time, duration_minutes,
                created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
             [
               e.id,
               e.kind,
@@ -1312,6 +1713,11 @@ export class LedgerStore {
               e.originalCurrency,
               e.originalAmountCents,
               e.exchangeRate,
+              e.paymentChannel,
+              e.roomName,
+              e.checkInTime,
+              e.checkOutTime,
+              e.durationMinutes,
               e.createdAt,
               e.updatedAt,
             ],

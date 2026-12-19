@@ -3,6 +3,7 @@ import {
   HStack,
   Image,
   LabeledContent,
+  Menu,
   ProgressView,
   Spacer,
   Text,
@@ -19,6 +20,8 @@ import {
   foregroundStyle,
   labelStyle,
   lineLimit,
+  menuIndicator,
+  menuStyle,
   monospacedDigit,
   padding,
   progressViewStyle,
@@ -29,13 +32,19 @@ import { isGlassEffectAPIAvailable, isLiquidGlassAvailable } from 'expo-glass-ef
 const supportsLiquidGlass = isGlassEffectAPIAvailable() && isLiquidGlassAvailable();
 
 import { type CurrencyCode, DEFAULT_CURRENCY } from '../../ledger/currencies';
-import { formatChineseDate } from '../../ledger/dates';
+import { formatChineseDate, formatRoomSessionRange } from '../../ledger/dates';
 import {
+  formatCashDelta,
   formatCents,
   formatEntryAmount,
   formatUnitPrice,
 } from '../../ledger/money';
-import { entryKindLabel, formatBudgetStatusText } from '../../ledger/rules';
+import {
+  entryKindLabel,
+  formatBudgetStatusText,
+  formatRoomDisplayLabel,
+  paymentChannelLabel,
+} from '../../ledger/rules';
 import {
   type EntryListItem,
   type ImpactPreview,
@@ -66,6 +75,10 @@ export function ProjectProgressRow({
 
   const statusText = formatBudgetStatusText(project, currency);
   const ratioText = `${formatCents(project.costCents, currency)} / ${formatCents(project.budgetCents, currency)}`;
+  const hasIncome = project.incomeCents > 0 || project.incomeCount > 0;
+  const incomeText = `已收 ${formatCents(project.incomeCents, currency)}`;
+  const netProfitText = `净盈亏 ${formatCashDelta(project.netProfitCents, currency)}`;
+  const isProfitPositive = project.netProfitCents >= 0;
 
   const voiceOverSummary = [
     project.name,
@@ -74,7 +87,10 @@ export function ProjectProgressRow({
       ? `超出预算 ${formatCents(project.overBudgetCents, currency)}，已用 ${project.usagePercent}%`
       : `预算剩余 ${formatCents(project.remainingCents, currency)}，已用 ${project.usagePercent}%`,
     `净成本 ${formatCents(project.costCents, currency)}，预算 ${formatCents(project.budgetCents, currency)}`,
-  ].join('，');
+    hasIncome ? `${incomeText}，${netProfitText}` : '',
+  ]
+    .filter(Boolean)
+    .join('，');
 
   return (
     <VStack
@@ -182,6 +198,53 @@ export function ProjectProgressRow({
           {project.expenseCount} 笔购买
         </Text>
       </HStack>
+
+      {hasIncome ? (
+        isLargeText ? (
+          <VStack alignment="leading" spacing={2}>
+            <Text
+              modifiers={[
+                font({ textStyle: 'footnote' }),
+                monospacedDigit(),
+                foregroundStyle({ type: 'hierarchical', style: 'secondary' }),
+              ]}>
+              {incomeText}
+            </Text>
+            <Text
+              modifiers={[
+                font({ textStyle: 'footnote', weight: 'medium' }),
+                monospacedDigit(),
+                foregroundStyle(
+                  isProfitPositive ? 'green' : { type: 'hierarchical', style: 'secondary' },
+                ),
+              ]}>
+              {netProfitText}
+            </Text>
+          </VStack>
+        ) : (
+          <HStack spacing={8}>
+            <Text
+              modifiers={[
+                font({ textStyle: 'footnote' }),
+                monospacedDigit(),
+                foregroundStyle({ type: 'hierarchical', style: 'secondary' }),
+              ]}>
+              {incomeText}
+            </Text>
+            <Spacer />
+            <Text
+              modifiers={[
+                font({ textStyle: 'footnote', weight: 'medium' }),
+                monospacedDigit(),
+                foregroundStyle(
+                  isProfitPositive ? 'green' : { type: 'hierarchical', style: 'secondary' },
+                ),
+              ]}>
+              {netProfitText}
+            </Text>
+          </HStack>
+        )
+      ) : null}
     </VStack>
   );
 }
@@ -217,14 +280,13 @@ export function EntryRow({
         ? ('green' as const)
         : ('primary' as const);
 
-  const scopeLabel =
-    entry.kind === 'income'
-      ? '共享资金'
+  const scopeLabel = entry.effectiveProjectName
+    ? entry.effectiveProjectArchived
+      ? `${entry.effectiveProjectName}（已归档）`
       : entry.effectiveProjectName
-        ? entry.effectiveProjectArchived
-          ? `${entry.effectiveProjectName}（已归档）`
-          : entry.effectiveProjectName
-        : '非项目';
+    : entry.kind === 'income'
+      ? '共享资金'
+      : '非项目';
 
   const foreignTag =
     entry.originalCurrency && entry.originalAmountCents !== null
@@ -240,9 +302,22 @@ export function EntryRow({
           : `净成本 ${formatCents(entry.netCostCents, currency)}`
       : null;
 
-  const showScopeBadge = mode === 'timeline' && (!hideProjectName || entry.kind === 'income');
-  const isProjectEntry = entry.kind !== 'income' && entry.effectiveProjectId !== null;
-  const isNonProjectEntry = entry.kind !== 'income' && entry.effectiveProjectId === null;
+  const showScopeBadge = mode === 'timeline' && !hideProjectName;
+  const isProjectEntry = entry.effectiveProjectId !== null;
+  const isNonProjectExpenseOrRefund = entry.kind !== 'income' && entry.effectiveProjectId === null;
+
+  const channelText =
+    entry.kind === 'income' && entry.paymentChannel
+      ? paymentChannelLabel(entry.paymentChannel)
+      : null;
+  const roomText =
+    entry.kind === 'income' && entry.roomName
+      ? formatRoomDisplayLabel(entry.roomName)
+      : null;
+  const sessionText =
+    entry.kind === 'income' && entry.checkInTime && entry.checkOutTime
+      ? formatRoomSessionRange(entry.checkInTime, entry.checkOutTime, entry.durationMinutes)
+      : null;
 
   const subtitleParts: string[] = [];
   if (mode === 'purchase') {
@@ -257,6 +332,22 @@ export function EntryRow({
     if (foreignTag && refundSecondaryLine) {
       subtitleParts.push(foreignTag);
     }
+  } else if (entry.kind === 'income') {
+    if (channelText) {
+      subtitleParts.push(channelText);
+    } else {
+      subtitleParts.push(kindText);
+    }
+    if (roomText) {
+      subtitleParts.push(roomText);
+    }
+    if (sessionText) {
+      subtitleParts.push(sessionText);
+    }
+    if (entry.merchant) {
+      subtitleParts.push(entry.merchant);
+    }
+    subtitleParts.push(formatChineseDate(entry.occurredOn, todayStr));
   } else {
     subtitleParts.push(kindText);
     if (entry.kind === 'refund' && entry.originalTitle) {
@@ -279,7 +370,7 @@ export function EntryRow({
           systemName="folder.fill"
           modifiers={[font({ textStyle: 'caption2' }), foregroundStyle(PROJECT_SCOPE_COLOR)]}
         />
-      ) : isNonProjectEntry ? (
+      ) : isNonProjectExpenseOrRefund ? (
         <Image
           systemName="circle.fill"
           modifiers={[font({ textStyle: 'caption2' }), foregroundStyle(NON_PROJECT_SCOPE_COLOR)]}
@@ -314,6 +405,10 @@ export function EntryRow({
     entry.title,
     kindText,
     scopeLabel,
+    channelText ?? '',
+    roomText ?? '',
+    sessionText ?? '',
+    entry.merchant ?? '',
     primaryAmount,
     foreignTag ?? '',
     entry.isFullyRefunded ? '已全退' : refundSecondaryLine ?? '',
@@ -422,32 +517,121 @@ export function ImpactSummaryRows({ preview }: { preview: ImpactPreview }) {
 
       {preview.affectedProjects.map(proj => {
         const over = proj.overBudgetCents > 0;
+        const costDeltaCents = proj.projectedCostCents - proj.currentCostCents;
+        const showBudget = costDeltaCents !== 0 || proj.incomeDeltaCents === 0;
+        const showIncome = proj.incomeDeltaCents !== 0;
+        const netProfitPositive = proj.projectedNetProfitCents >= 0;
         return (
-          <LabeledContent key={proj.projectId} label={`${proj.projectName} · 预算剩余`}>
-            <VStack alignment="trailing" spacing={2}>
-              <Text
-                modifiers={[
-                  font({ textStyle: 'body', weight: 'semibold' }),
-                  monospacedDigit(),
-                  foregroundStyle(over ? 'red' : 'primary'),
-                ]}>
-                {over
-                  ? `超出 ${formatCents(proj.overBudgetCents, currency)}`
-                  : formatCents(proj.projectedRemainingCents, currency)}
-              </Text>
-              <Text
-                modifiers={[
-                  font({ textStyle: 'caption' }),
-                  monospacedDigit(),
-                  foregroundStyle(over ? 'red' : { type: 'hierarchical', style: 'secondary' }),
-                ]}>
-                预计已用 {proj.usagePercent}%
-              </Text>
-            </VStack>
-          </LabeledContent>
+          <GroupRowsFragment key={proj.projectId}>
+            {showBudget ? (
+              <LabeledContent label={`${proj.projectName} · 预算剩余`}>
+                <VStack alignment="trailing" spacing={2}>
+                  <Text
+                    modifiers={[
+                      font({ textStyle: 'body', weight: 'semibold' }),
+                      monospacedDigit(),
+                      foregroundStyle(over ? 'red' : 'primary'),
+                    ]}>
+                    {over
+                      ? `超出 ${formatCents(proj.overBudgetCents, currency)}`
+                      : formatCents(proj.projectedRemainingCents, currency)}
+                  </Text>
+                  <Text
+                    modifiers={[
+                      font({ textStyle: 'caption' }),
+                      monospacedDigit(),
+                      foregroundStyle(over ? 'red' : { type: 'hierarchical', style: 'secondary' }),
+                    ]}>
+                    预计已用 {proj.usagePercent}%
+                  </Text>
+                </VStack>
+              </LabeledContent>
+            ) : null}
+
+            {showIncome ? (
+              <>
+                <LabeledContent label={`${proj.projectName} · 预计累计收入`}>
+                  <Text
+                    modifiers={[
+                      font({ textStyle: 'body', weight: 'semibold' }),
+                      monospacedDigit(),
+                      foregroundStyle('green'),
+                    ]}>
+                    {formatCents(proj.projectedIncomeCents, currency)}
+                  </Text>
+                </LabeledContent>
+                <LabeledContent label={`${proj.projectName} · 预计净盈亏`}>
+                  <VStack alignment="trailing" spacing={2}>
+                    <Text
+                      modifiers={[
+                        font({ textStyle: 'body', weight: 'semibold' }),
+                        monospacedDigit(),
+                        foregroundStyle(
+                          netProfitPositive ? 'green' : { type: 'hierarchical', style: 'secondary' },
+                        ),
+                      ]}>
+                      {formatCashDelta(proj.projectedNetProfitCents, currency)}
+                    </Text>
+                    <Text
+                      modifiers={[
+                        font({ textStyle: 'caption' }),
+                        foregroundStyle({ type: 'hierarchical', style: 'secondary' }),
+                      ]}>
+                      {netProfitPositive ? '已回本盈利' : '尚未回本'}
+                    </Text>
+                  </VStack>
+                </LabeledContent>
+              </>
+            ) : null}
+          </GroupRowsFragment>
         );
       })}
     </>
+  );
+}
+
+function GroupRowsFragment({ children }: { children: React.ReactNode }) {
+  return <>{children}</>;
+}
+
+/**
+ * Native SwiftUI floating quick-add menu anchored at bottomTrailing above the system tab bar.
+ * Presents "记收入" and "记支出" choices via native UIMenu.
+ */
+export function FloatingAddMenu({
+  label = '记一笔',
+  accessibilityText = label,
+  isDisabled = false,
+  onPressIncome,
+  onPressExpense,
+}: {
+  label?: string;
+  accessibilityText?: string;
+  isDisabled?: boolean;
+  onPressIncome: () => void;
+  onPressExpense: () => void;
+}) {
+  return (
+    <VStack modifiers={[padding({ trailing: 20, bottom: 16 })]}>
+      <Menu
+        label={label}
+        systemImage="plus"
+        modifiers={[
+          font({ textStyle: 'title3', weight: 'semibold' }),
+          buttonStyle(supportsLiquidGlass ? 'glassProminent' : 'borderedProminent'),
+          buttonBorderShape('circle'),
+          controlSize('extraLarge'),
+          labelStyle('iconOnly'),
+          tint('blue'),
+          menuStyle('button'),
+          menuIndicator('hidden'),
+          accessibilityLabel(accessibilityText),
+          disabled(isDisabled),
+        ]}>
+        <Button label="记收入" systemImage="plus.circle" onPress={onPressIncome} />
+        <Button label="记支出" systemImage="minus.circle" onPress={onPressExpense} />
+      </Menu>
+    </VStack>
   );
 }
 

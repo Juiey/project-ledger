@@ -15,6 +15,7 @@ import {
   Text,
   TextField,
   type TextFieldRef,
+  Toggle,
   Toolbar,
   ToolbarItem,
   useNativeState,
@@ -48,11 +49,16 @@ import {
   isSupportedCurrency,
 } from '../ledger/currencies';
 import {
+  computeRoomSessionDuration,
   dateStringToEndOfDay,
   dateStringToLocalDate,
   dateStringToStartOfDay,
+  dateToTimeString,
+  formatCheckOutPreview,
   getTodayDateString,
   localDateToDateString,
+  subtractMinutesFromTimeString,
+  timeStringToLocalDate,
 } from '../ledger/dates';
 import {
   centsToEditableString,
@@ -63,17 +69,31 @@ import {
   parseMoneyToCents,
 } from '../ledger/money';
 import {
+  formatRoomDisplayLabel,
+  generateRoomIncomeTitle,
+  isGroupBuyingChannel,
+  isPaymentChannel,
+  normalizeRoomName,
+  paymentChannelLabel,
+} from '../ledger/rules';
+import {
   type EntryKind,
   type ForeignCurrencyFields,
   type ImpactPreview,
   type LedgerConfig,
+  PAYMENT_CHANNELS,
+  type PaymentChannel,
   type ProjectSummary,
+  type RoomRecord,
 } from '../ledger/types';
 import { ImpactSummaryRows } from '../features/shared/LedgerRows.ios';
 import { type ActiveSheet, getErrorMessage, useStoreRevision } from '../features/shared/useLedgerData';
 
 const PROJECT_UNSET = '__unset__';
 const PROJECT_NONE = '__none__';
+const PAYMENT_CHANNEL_UNSET = '__channel_unset__';
+const ROOM_NONE = '__room_none__';
+const ROOM_CUSTOM = '__room_custom__';
 
 export type EntrySheetConfig = Extract<
   ActiveSheet,
@@ -192,14 +212,26 @@ export function EntrySheetContent({
   const initialAmountStr = initialCurrencySetup.amountStr;
   const initialExchangeRateStr = initialCurrencySetup.rateStr;
 
-  const initialTitleStr =
-    config.type === 'createRefund'
-      ? `${config.originalEntry.title}退款`
-      : config.type === 'editEntry'
-        ? config.entry.title
-        : config.duplicateFrom
-          ? config.duplicateFrom.title
-          : '';
+  const initialTitleStr = useMemo(() => {
+    if (config.type === 'createRefund') {
+      return `${config.originalEntry.title}退款`;
+    }
+    if (config.type === 'editEntry') {
+      return config.entry.title;
+    }
+    if (config.type === 'createEntry' && config.duplicateFrom) {
+      const dup = config.duplicateFrom;
+      if (
+        dup.kind === 'income' &&
+        dup.roomName &&
+        dup.title === generateRoomIncomeTitle(dup.roomName)
+      ) {
+        return '';
+      }
+      return dup.title;
+    }
+    return '';
+  }, [config]);
 
   const initialProjectChoice =
     config.type === 'createEntry'
@@ -213,6 +245,57 @@ export function EntrySheetContent({
       : config.type === 'editEntry'
         ? config.entry.projectId ?? PROJECT_NONE
         : PROJECT_NONE;
+
+  const initialChannelChoice: PaymentChannel | typeof PAYMENT_CHANNEL_UNSET =
+    config.type === 'editEntry'
+      ? config.entry.kind === 'income'
+        ? config.entry.paymentChannel ?? PAYMENT_CHANNEL_UNSET
+        : 'wechat'
+      : config.type === 'createEntry' && config.duplicateFrom
+        ? config.duplicateFrom.paymentChannel ?? 'wechat'
+        : 'wechat';
+
+  const initialRoomName: string | null =
+    config.type === 'editEntry'
+      ? config.entry.kind === 'income'
+        ? config.entry.roomName
+        : null
+      : config.type === 'createEntry' && config.duplicateFrom
+        ? config.duplicateFrom.kind === 'income'
+          ? config.duplicateFrom.roomName
+          : null
+        : null;
+
+  const defaultTimePair = useMemo(() => {
+    const nowHHmm = dateToTimeString(new Date());
+    return {
+      checkIn: subtractMinutesFromTimeString(nowHHmm, 240),
+      checkOut: nowHHmm,
+    };
+  }, []);
+
+  const initialTrackSession =
+    config.type === 'editEntry'
+      ? config.entry.kind === 'income' &&
+        Boolean(config.entry.checkInTime && config.entry.checkOutTime)
+      : config.type === 'createEntry' && config.duplicateFrom
+        ? config.duplicateFrom.kind === 'income' &&
+          Boolean(config.duplicateFrom.checkInTime && config.duplicateFrom.checkOutTime)
+        : false;
+
+  const initialCheckInTime =
+    config.type === 'editEntry' && config.entry.checkInTime
+      ? config.entry.checkInTime
+      : config.type === 'createEntry' && config.duplicateFrom?.checkInTime
+        ? config.duplicateFrom.checkInTime
+        : defaultTimePair.checkIn;
+
+  const initialCheckOutTime =
+    config.type === 'editEntry' && config.entry.checkOutTime
+      ? config.entry.checkOutTime
+      : config.type === 'createEntry' && config.duplicateFrom?.checkOutTime
+        ? config.duplicateFrom.checkOutTime
+        : defaultTimePair.checkOut;
 
   const initialDateStr =
     config.type === 'editEntry' ? config.entry.occurredOn : todayStr;
@@ -239,6 +322,7 @@ export function EntrySheetContent({
   const amountNativeState = useNativeState(initialAmountStr);
   const exchangeRateNativeState = useNativeState(initialExchangeRateStr);
   const titleNativeState = useNativeState(initialTitleStr);
+  const customRoomNativeState = useNativeState(initialRoomName ?? '');
   const merchantNativeState = useNativeState(initialMerchant);
   const noteNativeState = useNativeState(initialNote);
 
@@ -248,17 +332,33 @@ export function EntrySheetContent({
   const [exchangeRateRaw, setExchangeRateRaw] = useState(initialExchangeRateStr);
   const [title, setTitle] = useState(initialTitleStr);
   const [projectChoice, setProjectChoice] = useState(initialProjectChoice);
+  const [baselineProjectChoice, setBaselineProjectChoice] = useState(initialProjectChoice);
+  const [channelChoice, setChannelChoice] = useState<
+    PaymentChannel | typeof PAYMENT_CHANNEL_UNSET
+  >(initialChannelChoice);
+  const [roomChoice, setRoomChoice] = useState<string>(
+    initialRoomName ? ROOM_CUSTOM : ROOM_NONE,
+  );
+  const [customRoomName, setCustomRoomName] = useState(initialRoomName ?? '');
+  const [trackSession, setTrackSession] = useState(initialTrackSession);
+  const [checkInTime, setCheckInTime] = useState(initialCheckInTime);
+  const [checkOutTime, setCheckOutTime] = useState(initialCheckOutTime);
   const [occurredOn, setOccurredOn] = useState(initialDateStr);
   const [quantity, setQuantity] = useState(initialQuantity);
   const [merchant, setMerchant] = useState(initialMerchant);
   const [note, setNote] = useState(initialNote);
   const [moreExpanded, setMoreExpanded] = useState(
-    (config.type === 'editEntry' || (config.type === 'createEntry' && Boolean(config.duplicateFrom))) &&
-      (initialQuantity > 1 || initialMerchant.length > 0 || initialNote.length > 0),
+    initialCurrency !== baseCurrency ||
+      ((config.type === 'editEntry' ||
+        (config.type === 'createEntry' && Boolean(config.duplicateFrom))) &&
+        (initialQuantity > 1 || initialMerchant.length > 0 || initialNote.length > 0)),
   );
 
   const [ledger, setLedger] = useState<LedgerConfig | null>(null);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [projectsLoaded, setProjectsLoaded] = useState(false);
+  const [rooms, setRooms] = useState<RoomRecord[]>([]);
+  const [roomsLoaded, setRoomsLoaded] = useState(false);
   const [preview, setPreview] = useState<ImpactPreview | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
@@ -271,15 +371,20 @@ export function EntrySheetContent({
 
   const previewReqRef = useRef(0);
   const amountFieldRef = useRef<TextFieldRef>(null);
+  const userTouchedProjectRef = useRef(false);
+  const userTouchedRoomRef = useRef(false);
 
-  // Load ledger config & projects
+  // Load ledger config, projects, and rooms
   useEffect(() => {
     let active = true;
-    Promise.all([store.getLedgerConfig(), store.listProjects('all')])
-      .then(([cfg, list]) => {
+    Promise.all([store.getLedgerConfig(), store.listProjects('all'), store.listRooms()])
+      .then(([cfg, list, roomList]) => {
         if (!active) return;
         setLedger(cfg);
         setProjects(list);
+        setProjectsLoaded(true);
+        setRooms(roomList);
+        setRoomsLoaded(true);
       })
       .catch(() => {});
     return () => {
@@ -298,35 +403,95 @@ export function EntrySheetContent({
     return activeOnly;
   }, [config, projects]);
 
+  // Auto-resolve default active project (or fallback non-project) for income when unset
+  useEffect(() => {
+    if (!projectsLoaded) return;
+    if (config.type !== 'createEntry' || kind !== 'income') return;
+    if (projectChoice !== PROJECT_UNSET || userTouchedProjectRef.current) return;
+
+    const firstActive = projects.find(p => p.archivedAt === null);
+    const defaultChoice = firstActive ? firstActive.id : PROJECT_NONE;
+    setProjectChoice(defaultChoice);
+    if (baselineProjectChoice === PROJECT_UNSET) {
+      setBaselineProjectChoice(defaultChoice);
+    }
+  }, [baselineProjectChoice, config.type, kind, projectChoice, projects, projectsLoaded]);
+
+  // Match initialRoomName to preset room once rooms finish loading
+  useEffect(() => {
+    if (!roomsLoaded) return;
+    if (userTouchedRoomRef.current || initialRoomName === null) return;
+    if (rooms.some(r => r.name === initialRoomName)) {
+      setRoomChoice(initialRoomName);
+      setCustomRoomName('');
+      customRoomNativeState.set('');
+    }
+  }, [customRoomNativeState, initialRoomName, rooms, roomsLoaded]);
+
   const activeBaseCurrency = ledger?.currency ?? baseCurrency;
   const isForeignCurrency = selectedCurrency !== activeBaseCurrency;
 
+  const resolvedPaymentChannel: PaymentChannel | null = useMemo(() => {
+    if (kind !== 'income') return null;
+    if (channelChoice === PAYMENT_CHANNEL_UNSET) return null;
+    return channelChoice;
+  }, [channelChoice, kind]);
+
+  const effectiveRoomName: string | null = useMemo(() => {
+    if (kind !== 'income') return null;
+    if (roomChoice === ROOM_NONE) return null;
+    const candidate = roomChoice === ROOM_CUSTOM ? customRoomName : roomChoice;
+    const trimmed = candidate.trim();
+    if (trimmed.length === 0) return null;
+    return trimmed.slice(0, 30);
+  }, [customRoomName, kind, roomChoice]);
+
   const isDirty = useMemo(() => {
-    return (
+    const baseDirty =
       kind !== initialKind ||
       selectedCurrency !== initialCurrency ||
       amountRaw !== initialAmountStr ||
       (isForeignCurrency && exchangeRateRaw !== initialExchangeRateStr) ||
       title !== initialTitleStr ||
-      projectChoice !== initialProjectChoice ||
+      projectChoice !== baselineProjectChoice ||
       occurredOn !== initialDateStr ||
       quantity !== initialQuantity ||
       merchant !== initialMerchant ||
-      note !== initialNote
-    );
+      note !== initialNote;
+
+    if (baseDirty) return true;
+    if (kind === 'income') {
+      return (
+        channelChoice !== initialChannelChoice ||
+        effectiveRoomName !== initialRoomName ||
+        trackSession !== initialTrackSession ||
+        (trackSession &&
+          (checkInTime !== initialCheckInTime || checkOutTime !== initialCheckOutTime))
+      );
+    }
+    return false;
   }, [
     amountRaw,
+    baselineProjectChoice,
+    channelChoice,
+    checkInTime,
+    checkOutTime,
+    effectiveRoomName,
     exchangeRateRaw,
     initialAmountStr,
+    initialChannelChoice,
+    initialCheckInTime,
+    initialCheckOutTime,
     initialCurrency,
     initialDateStr,
     initialExchangeRateStr,
     initialKind,
     initialMerchant,
     initialNote,
-    initialProjectChoice,
     initialQuantity,
+    initialRoomName,
     initialTitleStr,
+    initialTrackSession,
     isForeignCurrency,
     kind,
     merchant,
@@ -336,6 +501,7 @@ export function EntrySheetContent({
     quantity,
     selectedCurrency,
     title,
+    trackSession,
   ]);
 
   useEffect(() => {
@@ -412,11 +578,68 @@ export function EntrySheetContent({
   }, [isForeignCurrency, parsedExchangeRate, parsedInputAmount, selectedCurrency]);
 
   const resolvedProjectId: string | null | undefined = useMemo(() => {
-    if (kind !== 'expense') return null;
+    if (kind === 'refund') return null;
     if (projectChoice === PROJECT_UNSET) return undefined;
     if (projectChoice === PROJECT_NONE) return null;
     return projectChoice;
   }, [kind, projectChoice]);
+
+  const handleRoomChoiceChange = useCallback(
+    (nextChoice: string) => {
+      userTouchedRoomRef.current = true;
+      setRoomChoice(nextChoice);
+      setValidationError(null);
+      if (nextChoice === ROOM_NONE) {
+        setCustomRoomName('');
+        customRoomNativeState.set('');
+        setTrackSession(false);
+        return;
+      }
+      if (nextChoice === ROOM_CUSTOM) {
+        if (customRoomName.trim().length > 0 && !trackSession) {
+          setTrackSession(true);
+        }
+        return;
+      }
+      setCustomRoomName('');
+      customRoomNativeState.set('');
+      if (!trackSession) {
+        setTrackSession(true);
+      }
+    },
+    [customRoomName, customRoomNativeState, trackSession],
+  );
+
+  const handleCustomRoomChange = useCallback(
+    (val: string) => {
+      userTouchedRoomRef.current = true;
+      const hadRoom = customRoomName.trim().length > 0;
+      const hasRoom = val.trim().length > 0;
+      setCustomRoomName(val);
+      setValidationError(null);
+      if (!hadRoom && hasRoom && !trackSession) {
+        setTrackSession(true);
+      }
+    },
+    [customRoomName, trackSession],
+  );
+
+  const checkInDate = useMemo(
+    () => timeStringToLocalDate(checkInTime, occurredOn),
+    [checkInTime, occurredOn],
+  );
+  const checkOutDate = useMemo(
+    () => timeStringToLocalDate(checkOutTime, occurredOn),
+    [checkOutTime, occurredOn],
+  );
+  const sessionPreview = useMemo(
+    () => computeRoomSessionDuration(checkInTime, checkOutTime),
+    [checkInTime, checkOutTime],
+  );
+  const checkOutPreviewText = useMemo(
+    () => formatCheckOutPreview(checkInTime, checkOutTime),
+    [checkInTime, checkOutTime],
+  );
 
   // Only refunds have a hard lower date bound (original purchase date).
   // Expenses and incomes allow any historical date up to maxDateStr and auto-pull openedOn back on save.
@@ -466,6 +689,11 @@ export function EntrySheetContent({
       return;
     }
 
+    const previewSessionCheckIn = kind === 'income' && trackSession ? checkInTime : null;
+    const previewSessionCheckOut = kind === 'income' && trackSession ? checkOutTime : null;
+    const previewIncomeTitle =
+      title.trim() || (effectiveRoomName ? generateRoomIncomeTitle(effectiveRoomName) : '预览');
+
     const compute = async (): Promise<ImpactPreview> => {
       if (config.type === 'createEntry') {
         if (kind === 'expense') {
@@ -482,8 +710,13 @@ export function EntrySheetContent({
           });
         }
         return store.previewSaveIncome({
-          title: title.trim() || '预览',
+          title: previewIncomeTitle,
           amountCents: convertedBaseAmount.cents,
+          projectId: resolvedProjectId ?? null,
+          paymentChannel: resolvedPaymentChannel,
+          roomName: effectiveRoomName,
+          checkInTime: previewSessionCheckIn,
+          checkOutTime: previewSessionCheckOut,
           merchant,
           note,
           occurredOn,
@@ -503,9 +736,17 @@ export function EntrySheetContent({
       }
       return store.previewUpdateEntry({
         id: config.entry.id,
-        title: title.trim() || config.entry.title,
+        title:
+          kind === 'income'
+            ? title.trim() ||
+              (effectiveRoomName ? generateRoomIncomeTitle(effectiveRoomName) : config.entry.title)
+            : title.trim() || config.entry.title,
         amountCents: convertedBaseAmount.cents,
-        projectId: kind === 'expense' ? resolvedProjectId ?? null : null,
+        projectId: kind === 'refund' ? null : resolvedProjectId ?? null,
+        paymentChannel: kind === 'income' ? resolvedPaymentChannel : null,
+        roomName: kind === 'income' ? effectiveRoomName : null,
+        checkInTime: previewSessionCheckIn,
+        checkOutTime: previewSessionCheckOut,
         quantity: kind === 'expense' ? quantity : 1,
         merchant: kind === 'refund' ? null : merchant,
         note,
@@ -527,38 +768,61 @@ export function EntrySheetContent({
         setValidationError(getErrorMessage(err));
       });
   }, [
+    checkInTime,
+    checkOutTime,
     config,
     convertedBaseAmount,
+    effectiveRoomName,
     kind,
     merchant,
     note,
     occurredOn,
     quantity,
     resolvedForeignFields,
+    resolvedPaymentChannel,
     resolvedProjectId,
     revision,
     store,
     title,
+    trackSession,
   ]);
 
   const validateAndPreview = useCallback(async (): Promise<{
     cents: number;
     cleanTitle: string;
+    cleanRoomName: string | null;
     foreign: ForeignCurrencyFields;
     freshPreview: ImpactPreview;
     checkedRevision: number;
   } | null> => {
-    const cleanTitle = title.trim();
-    if (cleanTitle.length === 0) {
-      setValidationError(
-        kind === 'expense'
-          ? '请填写物品或费用名称'
-          : kind === 'income'
-            ? '请填写收入来源'
-            : '请填写退款说明',
-      );
+    let cleanRoomName: string | null = null;
+    if (kind === 'income') {
+      if (roomChoice === ROOM_CUSTOM) {
+        if (customRoomName.trim().length === 0) {
+          setValidationError('请填写自定义房间号，或选择“无（非房费收入）”');
+          return null;
+        }
+        cleanRoomName = normalizeRoomName(customRoomName);
+      } else if (roomChoice !== ROOM_NONE) {
+        cleanRoomName = normalizeRoomName(roomChoice);
+      }
+    }
+
+    let cleanTitle = title.trim();
+    if (kind === 'income') {
+      if (cleanTitle.length === 0) {
+        if (cleanRoomName !== null) {
+          cleanTitle = generateRoomIncomeTitle(cleanRoomName);
+        } else {
+          setValidationError('请填写收入来源');
+          return null;
+        }
+      }
+    } else if (cleanTitle.length === 0) {
+      setValidationError(kind === 'expense' ? '请填写物品或费用名称' : '请填写退款说明');
       return null;
     }
+
     const parsedInput = parseMoneyToCents(amountRaw, {
       allowZero: false,
       currency: selectedCurrency,
@@ -599,6 +863,9 @@ export function EntrySheetContent({
       return null;
     }
 
+    const sessionCheckIn = kind === 'income' && trackSession ? checkInTime : null;
+    const sessionCheckOut = kind === 'income' && trackSession ? checkOutTime : null;
+
     const checkedRevision = store.getRevision();
     let freshPreview: ImpactPreview;
     if (config.type === 'createEntry') {
@@ -618,6 +885,11 @@ export function EntrySheetContent({
           : await store.previewSaveIncome({
               title: cleanTitle,
               amountCents: baseCents,
+              projectId: resolvedProjectId ?? null,
+              paymentChannel: resolvedPaymentChannel,
+              roomName: cleanRoomName,
+              checkInTime: sessionCheckIn,
+              checkOutTime: sessionCheckOut,
               merchant,
               note,
               occurredOn,
@@ -638,7 +910,11 @@ export function EntrySheetContent({
         id: config.entry.id,
         title: cleanTitle,
         amountCents: baseCents,
-        projectId: kind === 'expense' ? resolvedProjectId ?? null : null,
+        projectId: kind === 'refund' ? null : resolvedProjectId ?? null,
+        paymentChannel: kind === 'income' ? resolvedPaymentChannel : null,
+        roomName: kind === 'income' ? cleanRoomName : null,
+        checkInTime: sessionCheckIn,
+        checkOutTime: sessionCheckOut,
         quantity: kind === 'expense' ? quantity : 1,
         merchant: kind === 'refund' ? null : merchant,
         note,
@@ -648,10 +924,13 @@ export function EntrySheetContent({
       });
     }
 
-    return { cents: baseCents, cleanTitle, foreign, freshPreview, checkedRevision };
+    return { cents: baseCents, cleanTitle, cleanRoomName, foreign, freshPreview, checkedRevision };
   }, [
     amountRaw,
+    checkInTime,
+    checkOutTime,
     config,
+    customRoomName,
     exchangeRateRaw,
     isForeignCurrency,
     kind,
@@ -659,14 +938,25 @@ export function EntrySheetContent({
     note,
     occurredOn,
     quantity,
+    resolvedPaymentChannel,
     resolvedProjectId,
+    roomChoice,
     selectedCurrency,
     store,
     title,
+    trackSession,
   ]);
 
   const commitWrite = useCallback(
-    async (cents: number, cleanTitle: string, foreign: ForeignCurrencyFields) => {
+    async (
+      cents: number,
+      cleanTitle: string,
+      cleanRoomName: string | null,
+      foreign: ForeignCurrencyFields,
+    ) => {
+      const sessionCheckIn = kind === 'income' && trackSession ? checkInTime : null;
+      const sessionCheckOut = kind === 'income' && trackSession ? checkOutTime : null;
+
       if (config.type === 'createEntry') {
         if (kind === 'expense') {
           await store.saveExpense({
@@ -686,6 +976,11 @@ export function EntrySheetContent({
             id: config.draftId,
             title: cleanTitle,
             amountCents: cents,
+            projectId: resolvedProjectId ?? null,
+            paymentChannel: resolvedPaymentChannel,
+            roomName: cleanRoomName,
+            checkInTime: sessionCheckIn,
+            checkOutTime: sessionCheckOut,
             merchant,
             note,
             occurredOn,
@@ -708,7 +1003,11 @@ export function EntrySheetContent({
           id: config.entry.id,
           title: cleanTitle,
           amountCents: cents,
-          projectId: kind === 'expense' ? resolvedProjectId ?? null : null,
+          projectId: kind === 'refund' ? null : resolvedProjectId ?? null,
+          paymentChannel: kind === 'income' ? resolvedPaymentChannel : null,
+          roomName: kind === 'income' ? cleanRoomName : null,
+          checkInTime: sessionCheckIn,
+          checkOutTime: sessionCheckOut,
           quantity: kind === 'expense' ? quantity : 1,
           merchant: kind === 'refund' ? null : merchant,
           note,
@@ -718,7 +1017,20 @@ export function EntrySheetContent({
         });
       }
     },
-    [config, kind, merchant, note, occurredOn, quantity, resolvedProjectId, store],
+    [
+      checkInTime,
+      checkOutTime,
+      config,
+      kind,
+      merchant,
+      note,
+      occurredOn,
+      quantity,
+      resolvedPaymentChannel,
+      resolvedProjectId,
+      store,
+      trackSession,
+    ],
   );
 
   const handleSavePress = useCallback(async () => {
@@ -737,7 +1049,7 @@ export function EntrySheetContent({
         return;
       }
 
-      await commitWrite(checked.cents, checked.cleanTitle, checked.foreign);
+      await commitWrite(checked.cents, checked.cleanTitle, checked.cleanRoomName, checked.foreign);
       onClose();
     } catch (err) {
       setValidationError(getErrorMessage(err, '保存失败，请检查输入后重试'));
@@ -765,7 +1077,7 @@ export function EntrySheetContent({
         return;
       }
 
-      await commitWrite(checked.cents, checked.cleanTitle, checked.foreign);
+      await commitWrite(checked.cents, checked.cleanTitle, checked.cleanRoomName, checked.foreign);
       setPendingWarning(null);
       onClose();
     } catch (err) {
@@ -809,18 +1121,94 @@ export function EntrySheetContent({
   const amountPlaceholder =
     selectedCurrencyMeta.displayDecimals === 0 ? '例如 5000' : '0.00';
   const titleLabel =
-    kind === 'expense' ? '名称' : kind === 'income' ? '收入来源' : '退款说明';
+    kind === 'expense'
+      ? '名称'
+      : kind === 'income'
+        ? effectiveRoomName !== null
+          ? '名称 / 说明（选填）'
+          : '收入来源'
+        : '退款说明';
   const titlePlaceholder =
     kind === 'expense'
       ? '如 显示器支架、运费'
       : kind === 'income'
-        ? '如 项目回款、工资'
+        ? effectiveRoomName !== null
+          ? `默认：${generateRoomIncomeTitle(effectiveRoomName)}`
+          : '如 散客茶位、卖水收入'
         : '如 部分退款、退货退款';
 
   const avgUnitPrice =
     kind === 'expense' && convertedBaseAmount?.ok
       ? formatUnitPrice(convertedBaseAmount.cents, quantity, activeBaseCurrency)
       : null;
+
+  const isGroupBuying = kind === 'income' && isGroupBuyingChannel(resolvedPaymentChannel);
+
+  const foreignRateRows = isForeignCurrency ? (
+    <>
+      <LabeledContent label={`汇率（1 ${selectedCurrency}→${activeBaseCurrency}）`}>
+        <TextField
+          text={exchangeRateNativeState}
+          placeholder="例如 7.25"
+          onTextChange={val => {
+            setExchangeRateRaw(val);
+            setValidationError(null);
+          }}
+          modifiers={[
+            multilineTextAlignment('trailing'),
+            keyboardType('decimal-pad'),
+            submitLabel('done'),
+          ]}
+        />
+      </LabeledContent>
+
+      <LabeledContent label={`折合${baseCurrencyMeta.name}（入账）`}>
+        {convertedBaseAmount?.ok ? (
+          <Text
+            modifiers={[
+              font({ textStyle: 'body', weight: 'semibold' }),
+              monospacedDigit(),
+            ]}>
+            {formatCents(convertedBaseAmount.cents, activeBaseCurrency)}
+          </Text>
+        ) : (
+          <Text
+            modifiers={[
+              font({ textStyle: 'footnote' }),
+              foregroundStyle(
+                parsedExchangeRate && !parsedExchangeRate.ok
+                  ? 'red'
+                  : { type: 'hierarchical', style: 'secondary' },
+              ),
+            ]}>
+            {parsedExchangeRate && !parsedExchangeRate.ok
+              ? parsedExchangeRate.error
+              : convertedBaseAmount && !convertedBaseAmount.ok
+                ? convertedBaseAmount.error
+                : '输入原币金额后自动折算'}
+          </Text>
+        )}
+      </LabeledContent>
+    </>
+  ) : null;
+
+  const currencyPickerNode = (
+    <Picker
+      label="币种"
+      selection={selectedCurrency}
+      onSelectionChange={val => {
+        if (isSupportedCurrency(val)) {
+          handleCurrencyChange(val);
+        }
+      }}
+      modifiers={[pickerStyle('menu')]}>
+      {CURRENCIES.map(item => (
+        <Text key={item.code} modifiers={[tag(item.code)]}>
+          {formatCurrencyPickerLabel(item.code)}
+        </Text>
+      ))}
+    </Picker>
+  );
 
   const warningMessage = pendingWarning
     ? [
@@ -906,72 +1294,25 @@ export function EntrySheetContent({
                           金额请填写实际支付的总额（已包含优惠或一起付的费用），不会再乘数量。
                         </Text>
                       ) : kind === 'income' ? (
-                        <Text>收入统一归入共享资金，不增加单个项目预算。</Text>
+                        <Text>
+                          {isGroupBuying
+                            ? '团购统一只记商家实际到手金额，确保账本余额与真实到账一致。'
+                            : '收入计入资金余额；关联项目后同步计入项目累计收入与净盈亏，不占用项目预算。'}
+                        </Text>
                       ) : (
                         <Text>按实际到账日期计入共享资金，并自动冲减原支出所属项目成本。</Text>
                       )
                     }>
-                    <LabeledContent label={titleLabel}>
-                      <TextField
-                        text={titleNativeState}
-                        placeholder={titlePlaceholder}
-                        autoFocus={config.type === 'createEntry'}
-                        onTextChange={val => {
-                          setTitle(val);
-                          setValidationError(null);
-                        }}
-                        modifiers={[
-                          multilineTextAlignment('trailing'),
-                          submitLabel('next'),
-                          onSubmit(() => {
-                            void amountFieldRef.current?.focus();
-                          }),
-                        ]}
-                      />
-                    </LabeledContent>
-
-                    <LabeledContent label={amountLabel}>
-                      <TextField
-                        ref={amountFieldRef}
-                        text={amountNativeState}
-                        placeholder={amountPlaceholder}
-                        onTextChange={val => {
-                          setAmountRaw(val);
-                          setValidationError(null);
-                        }}
-                        modifiers={[
-                          multilineTextAlignment('trailing'),
-                          keyboardType('decimal-pad'),
-                          submitLabel('done'),
-                        ]}
-                      />
-                    </LabeledContent>
-
-                    <Picker
-                      label="币种"
-                      selection={selectedCurrency}
-                      onSelectionChange={val => {
-                        if (isSupportedCurrency(val)) {
-                          handleCurrencyChange(val);
-                        }
-                      }}
-                      modifiers={[pickerStyle('menu')]}>
-                      {CURRENCIES.map(item => (
-                        <Text key={item.code} modifiers={[tag(item.code)]}>
-                          {formatCurrencyPickerLabel(item.code)}
-                        </Text>
-                      ))}
-                    </Picker>
-
-                    {isForeignCurrency ? (
+                    {kind === 'income' ? (
                       <>
-                        <LabeledContent
-                          label={`汇率（1 ${selectedCurrency}→${activeBaseCurrency}）`}>
+                        <LabeledContent label={amountLabel}>
                           <TextField
-                            text={exchangeRateNativeState}
-                            placeholder="例如 7.25"
+                            ref={amountFieldRef}
+                            text={amountNativeState}
+                            placeholder={amountPlaceholder}
+                            autoFocus={config.type === 'createEntry'}
                             onTextChange={val => {
-                              setExchangeRateRaw(val);
+                              setAmountRaw(val);
                               setValidationError(null);
                             }}
                             modifiers={[
@@ -982,61 +1323,213 @@ export function EntrySheetContent({
                           />
                         </LabeledContent>
 
-                        <LabeledContent label={`折合${baseCurrencyMeta.name}（入账）`}>
-                          {convertedBaseAmount?.ok ? (
-                            <Text
-                              modifiers={[
-                                font({ textStyle: 'body', weight: 'semibold' }),
-                                monospacedDigit(),
-                              ]}>
-                              {formatCents(convertedBaseAmount.cents, activeBaseCurrency)}
+                        {foreignRateRows}
+
+                        <Picker
+                          label="收款渠道"
+                          selection={channelChoice}
+                          onSelectionChange={val => {
+                            if (val === PAYMENT_CHANNEL_UNSET || isPaymentChannel(val)) {
+                              setChannelChoice(val);
+                              setValidationError(null);
+                            }
+                          }}
+                          modifiers={[pickerStyle('menu')]}>
+                          {channelChoice === PAYMENT_CHANNEL_UNSET ? (
+                            <Text modifiers={[tag(PAYMENT_CHANNEL_UNSET)]}>未指定（请选择）</Text>
+                          ) : null}
+                          {PAYMENT_CHANNELS.map(ch => (
+                            <Text key={ch} modifiers={[tag(ch)]}>
+                              {paymentChannelLabel(ch)}
                             </Text>
-                          ) : (
-                            <Text
-                              modifiers={[
-                                font({ textStyle: 'footnote' }),
-                                foregroundStyle(
-                                  parsedExchangeRate && !parsedExchangeRate.ok
-                                    ? 'red'
-                                    : { type: 'hierarchical', style: 'secondary' },
-                                ),
-                              ]}>
-                              {parsedExchangeRate && !parsedExchangeRate.ok
-                                ? parsedExchangeRate.error
-                                : convertedBaseAmount && !convertedBaseAmount.ok
-                                  ? convertedBaseAmount.error
-                                  : '输入原币金额后自动折算'}
+                          ))}
+                        </Picker>
+
+                        <Picker
+                          label="所属项目"
+                          selection={projectChoice}
+                          onSelectionChange={val => {
+                            if (typeof val === 'string') {
+                              userTouchedProjectRef.current = true;
+                              setProjectChoice(val);
+                              setValidationError(null);
+                            }
+                          }}
+                          modifiers={[pickerStyle('menu')]}>
+                          {projectChoice === PROJECT_UNSET ? (
+                            <Text modifiers={[tag(PROJECT_UNSET)]}>请选择项目或非项目</Text>
+                          ) : null}
+                          <Text modifiers={[tag(PROJECT_NONE)]}>非项目（共享资金）</Text>
+                          {selectableProjects.map(p => (
+                            <Text key={p.id} modifiers={[tag(p.id)]}>
+                              {p.archivedAt !== null ? `${p.name}（已归档）` : p.name}
                             </Text>
-                          )}
+                          ))}
+                        </Picker>
+
+                        <Picker
+                          label="房间号"
+                          selection={roomChoice}
+                          onSelectionChange={val => {
+                            if (typeof val === 'string') {
+                              handleRoomChoiceChange(val);
+                            }
+                          }}
+                          modifiers={[pickerStyle('menu')]}>
+                          <Text modifiers={[tag(ROOM_NONE)]}>无（非房费收入）</Text>
+                          {rooms.map(r => (
+                            <Text key={r.id} modifiers={[tag(r.name)]}>
+                              {formatRoomDisplayLabel(r.name)}
+                            </Text>
+                          ))}
+                          <Text modifiers={[tag(ROOM_CUSTOM)]}>自定义房间号…</Text>
+                        </Picker>
+
+                        {roomChoice === ROOM_CUSTOM ? (
+                          <LabeledContent label="自定义房号">
+                            <TextField
+                              text={customRoomNativeState}
+                              placeholder="如 888、VIP1"
+                              onTextChange={handleCustomRoomChange}
+                              modifiers={[multilineTextAlignment('trailing'), submitLabel('next')]}
+                            />
+                          </LabeledContent>
+                        ) : null}
+
+                        <Toggle
+                          label="记录包间时段"
+                          isOn={trackSession}
+                          onIsOnChange={val => {
+                            setTrackSession(val);
+                            setValidationError(null);
+                          }}
+                        />
+
+                        {trackSession ? (
+                          <>
+                            <DatePicker
+                              title="开房时间"
+                              selection={checkInDate}
+                              displayedComponents={['hourAndMinute']}
+                              onDateChange={d => {
+                                setCheckInTime(dateToTimeString(d));
+                                setValidationError(null);
+                              }}
+                            />
+                            <DatePicker
+                              title="离场时间"
+                              selection={checkOutDate}
+                              displayedComponents={['hourAndMinute']}
+                              onDateChange={d => {
+                                setCheckOutTime(dateToTimeString(d));
+                                setValidationError(null);
+                              }}
+                            />
+                            <LabeledContent label="时段统计">
+                              <Text
+                                modifiers={[
+                                  font({ textStyle: 'subheadline', weight: 'medium' }),
+                                  monospacedDigit(),
+                                  foregroundStyle(
+                                    sessionPreview.isCrossMidnight
+                                      ? 'orange'
+                                      : { type: 'hierarchical', style: 'secondary' },
+                                  ),
+                                ]}>
+                                {checkOutPreviewText}
+                              </Text>
+                            </LabeledContent>
+                          </>
+                        ) : null}
+
+                        <LabeledContent label={titleLabel}>
+                          <TextField
+                            text={titleNativeState}
+                            placeholder={titlePlaceholder}
+                            onTextChange={val => {
+                              setTitle(val);
+                              setValidationError(null);
+                            }}
+                            modifiers={[multilineTextAlignment('trailing'), submitLabel('done')]}
+                          />
                         </LabeledContent>
                       </>
-                    ) : null}
+                    ) : (
+                      <>
+                        <LabeledContent label={titleLabel}>
+                          <TextField
+                            text={titleNativeState}
+                            placeholder={titlePlaceholder}
+                            autoFocus={config.type === 'createEntry'}
+                            onTextChange={val => {
+                              setTitle(val);
+                              setValidationError(null);
+                            }}
+                            modifiers={[
+                              multilineTextAlignment('trailing'),
+                              submitLabel('next'),
+                              onSubmit(() => {
+                                void amountFieldRef.current?.focus();
+                              }),
+                            ]}
+                          />
+                        </LabeledContent>
 
-                    {kind === 'expense' ? (
-                      <Picker
-                        label="所属项目"
-                        selection={projectChoice}
-                        onSelectionChange={val => {
-                          if (typeof val === 'string') {
-                            setProjectChoice(val);
-                            setValidationError(null);
-                          }
-                        }}
-                        modifiers={[pickerStyle('menu')]}>
-                        {projectChoice === PROJECT_UNSET ? (
-                          <Text modifiers={[tag(PROJECT_UNSET)]}>请选择项目或非项目</Text>
+                        <LabeledContent label={amountLabel}>
+                          <TextField
+                            ref={amountFieldRef}
+                            text={amountNativeState}
+                            placeholder={amountPlaceholder}
+                            onTextChange={val => {
+                              setAmountRaw(val);
+                              setValidationError(null);
+                            }}
+                            modifiers={[
+                              multilineTextAlignment('trailing'),
+                              keyboardType('decimal-pad'),
+                              submitLabel('done'),
+                            ]}
+                          />
+                        </LabeledContent>
+
+                        {currencyPickerNode}
+
+                        {foreignRateRows}
+
+                        {kind === 'expense' ? (
+                          <Picker
+                            label="所属项目"
+                            selection={projectChoice}
+                            onSelectionChange={val => {
+                              if (typeof val === 'string') {
+                                userTouchedProjectRef.current = true;
+                                setProjectChoice(val);
+                                setValidationError(null);
+                              }
+                            }}
+                            modifiers={[pickerStyle('menu')]}>
+                            {projectChoice === PROJECT_UNSET ? (
+                              <Text modifiers={[tag(PROJECT_UNSET)]}>请选择项目或非项目</Text>
+                            ) : null}
+                            <Text modifiers={[tag(PROJECT_NONE)]}>非项目（仅计入总账）</Text>
+                            {selectableProjects.map(p => (
+                              <Text key={p.id} modifiers={[tag(p.id)]}>
+                                {p.archivedAt !== null ? `${p.name}（已归档）` : p.name}
+                              </Text>
+                            ))}
+                          </Picker>
                         ) : null}
-                        <Text modifiers={[tag(PROJECT_NONE)]}>非项目（仅计入总账）</Text>
-                        {selectableProjects.map(p => (
-                          <Text key={p.id} modifiers={[tag(p.id)]}>
-                            {p.archivedAt !== null ? `${p.name}（已归档）` : p.name}
-                          </Text>
-                        ))}
-                      </Picker>
-                    ) : null}
+                      </>
+                    )}
 
                     <DatePicker
-                      title={kind === 'expense' ? '付款日期' : '到账日期'}
+                      title={
+                        kind === 'expense'
+                          ? '付款日期'
+                          : kind === 'income' && trackSession
+                            ? '营业日期'
+                            : '到账日期'
+                      }
                       selection={selectedDate}
                       range={datePickerRange}
                       displayedComponents={['date']}
@@ -1045,6 +1538,16 @@ export function EntrySheetContent({
                         setValidationError(null);
                       }}
                     />
+
+                    {kind === 'income' && trackSession && sessionPreview.isCrossMidnight ? (
+                      <Text
+                        modifiers={[
+                          font({ textStyle: 'footnote' }),
+                          foregroundStyle({ type: 'hierarchical', style: 'secondary' }),
+                        ]}>
+                        跨零点时段将按开房当天营业日（{occurredOn}）入账
+                      </Text>
+                    ) : null}
 
                     {willExtendOpenedOn && ledger ? (
                       <Text
@@ -1074,6 +1577,8 @@ export function EntrySheetContent({
                       label="更多信息"
                       isExpanded={moreExpanded}
                       onIsExpandedChange={setMoreExpanded}>
+                      {kind === 'income' ? currencyPickerNode : null}
+
                       {kind === 'expense' ? (
                         <>
                           <Stepper
@@ -1119,7 +1624,11 @@ export function EntrySheetContent({
                         </Text>
                         <TextField
                           text={noteNativeState}
-                          placeholder="补充型号、规格或退款原因"
+                          placeholder={
+                            kind === 'income'
+                              ? '补充包间优惠、台费说明或客人信息'
+                              : '补充型号、规格或退款原因'
+                          }
                           axis="vertical"
                           onTextChange={setNote}
                           modifiers={[lineLimit({ min: 2, max: 4 })]}

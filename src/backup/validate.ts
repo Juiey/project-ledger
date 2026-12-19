@@ -1,22 +1,32 @@
-import { addDaysToDateString, compareDateStrings, getTodayDateString, isValidDateString } from '../ledger/dates';
+import {
+  addDaysToDateString,
+  compareDateStrings,
+  computeRoomSessionDuration,
+  getTodayDateString,
+  isValidDateString,
+  isValidTimeString,
+} from '../ledger/dates';
 import { type CurrencyCode, DEFAULT_CURRENCY, isSupportedCurrency } from '../ledger/currencies';
 import { assertSafeCentsSum, assertValidCents, formatCents } from '../ledger/money';
 import {
   assertLedgerAccountingIdentity,
+  isPaymentChannel,
   normalizeForeignCurrencyFields,
 } from '../ledger/rules';
 import {
-  type BackupDocumentV2,
+  type BackupDocumentV3,
   type EntryKind,
   type EntryRecord,
   type LedgerConfig,
   LedgerError,
+  type PaymentChannel,
   type ProjectRecord,
+  type RoomRecord,
   type ValidatedBackupSummary,
 } from '../ledger/types';
 
 export const BACKUP_FORMAT = 'project-ledger-backup' as const;
-export const BACKUP_VERSION = 2 as const;
+export const BACKUP_VERSION = 3 as const;
 export const MAX_BACKUP_BYTES = 10 * 1024 * 1024; // 10 MB
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -93,8 +103,8 @@ export function parseBackupJson(
 }
 
 /**
- * Validates both v1 (legacy CNY-only) and v2 (multi-currency) backup documents,
- * returning a normalized v2 document and verified summary totals.
+ * Validates v1 (legacy CNY-only), v2 (multi-currency), and v3 (rooms + income channel/session) backup documents,
+ * returning a normalized v3 document and verified summary totals.
  */
 export function validateBackupDocument(
   raw: unknown,
@@ -108,10 +118,10 @@ export function validateBackupDocument(
     throw new LedgerError('INVALID_BACKUP', '不是“项目账本”生成的备份文件');
   }
 
-  if (raw.version !== 1 && raw.version !== BACKUP_VERSION) {
+  if (raw.version !== 1 && raw.version !== 2 && raw.version !== BACKUP_VERSION) {
     throw new LedgerError(
       'INVALID_BACKUP',
-      `不支持的备份版本（v${String(raw.version)}），当前支持 v1 与 v${BACKUP_VERSION}`,
+      `不支持的备份版本（v${String(raw.version)}），当前支持 v1、v2 与 v${BACKUP_VERSION}`,
     );
   }
 
@@ -173,6 +183,51 @@ export function validateBackupDocument(
   }
   if (!Array.isArray(raw.entries)) {
     throw new LedgerError('INVALID_BACKUP', '备份文件缺少流水列表');
+  }
+  if (raw.version === 3 && !Array.isArray(raw.rooms)) {
+    throw new LedgerError('INVALID_BACKUP', '备份文件缺少房间列表');
+  }
+  if (raw.version !== 3 && raw.rooms !== undefined && !Array.isArray(raw.rooms)) {
+    throw new LedgerError('INVALID_BACKUP', '备份文件房间列表格式无效');
+  }
+
+  const rawRooms: unknown[] = Array.isArray(raw.rooms) ? raw.rooms : [];
+  const roomIdSet = new Set<string>();
+  const roomNameSet = new Set<string>();
+  const rooms: RoomRecord[] = [];
+
+  for (let i = 0; i < rawRooms.length; i += 1) {
+    const item = rawRooms[i];
+    if (!isRecord(item)) {
+      throw new LedgerError('INVALID_BACKUP', `第 ${i + 1} 个房间记录格式无效`);
+    }
+    const id = requireNonEmptyString(item.id, `第 ${i + 1} 个房间编号`, 64);
+    if (roomIdSet.has(id)) {
+      throw new LedgerError('INVALID_BACKUP', `备份文件中存在重复的房间编号（${id}）`);
+    }
+    const name = requireNonEmptyString(item.name, `第 ${i + 1} 个房间名称`, 30);
+    if (roomNameSet.has(name)) {
+      throw new LedgerError('INVALID_BACKUP', `备份文件中存在重复的房间名称（${name}）`);
+    }
+    const sortOrder = requireSafeInt(item.sortOrder, `房间“${name}”排序值`);
+    if (sortOrder < 0) {
+      throw new LedgerError('INVALID_BACKUP', `房间“${name}”排序值不能为负数`);
+    }
+    const createdAt = requireSafeInt(item.createdAt, `房间“${name}”创建时间`);
+    const updatedAt = requireSafeInt(item.updatedAt, `房间“${name}”更新时间`);
+    if (createdAt < 0 || updatedAt < 0) {
+      throw new LedgerError('INVALID_BACKUP', `房间“${name}”时间戳无效`);
+    }
+
+    roomIdSet.add(id);
+    roomNameSet.add(name);
+    rooms.push({
+      id,
+      name,
+      sortOrder,
+      createdAt,
+      updatedAt,
+    });
   }
 
   const projectMap = new Map<string, ProjectRecord>();
@@ -334,6 +389,29 @@ export function validateBackupDocument(
       }
     }
 
+    let paymentChannel: PaymentChannel | null = null;
+    if (item.paymentChannel !== null && item.paymentChannel !== undefined) {
+      if (!isPaymentChannel(item.paymentChannel)) {
+        throw new LedgerError(
+          'INVALID_BACKUP',
+          `流水“${title}”收款渠道无效（${String(item.paymentChannel)}）`,
+        );
+      }
+      paymentChannel = item.paymentChannel;
+    }
+
+    const roomName = optionalString(item.roomName, `流水“${title}”房间号`, 30);
+    const rawCheckInTime = optionalString(item.checkInTime, `流水“${title}”开房时间`, 16);
+    const rawCheckOutTime = optionalString(item.checkOutTime, `流水“${title}”离场时间`, 16);
+    let rawDurationMinutes: number | null = null;
+    if (item.durationMinutes !== null && item.durationMinutes !== undefined) {
+      rawDurationMinutes = requireSafeInt(item.durationMinutes, `流水“${title}”包间时长`);
+    }
+
+    let checkInTime: string | null = null;
+    let checkOutTime: string | null = null;
+    let durationMinutes: number | null = null;
+
     if (kind === 'expense') {
       if (refundOf !== null) {
         throw new LedgerError('INVALID_BACKUP', `支出“${title}”不能包含关联原单字段`);
@@ -341,9 +419,45 @@ export function validateBackupDocument(
       if (projectId !== null && !projectMap.has(projectId)) {
         throw new LedgerError('INVALID_BACKUP', `支出“${title}”引用了不存在的项目（${projectId}）`);
       }
+      if (
+        paymentChannel !== null ||
+        roomName !== null ||
+        rawCheckInTime !== null ||
+        rawCheckOutTime !== null ||
+        rawDurationMinutes !== null
+      ) {
+        throw new LedgerError('INVALID_BACKUP', `支出“${title}”不能包含收入渠道或包间字段`);
+      }
     } else if (kind === 'income') {
-      if (projectId !== null || refundOf !== null || quantity !== 1) {
+      if (refundOf !== null || quantity !== 1) {
         throw new LedgerError('INVALID_BACKUP', `收入“${title}”字段不符合规则`);
+      }
+      if (projectId !== null && !projectMap.has(projectId)) {
+        throw new LedgerError('INVALID_BACKUP', `收入“${title}”引用了不存在的项目（${projectId}）`);
+      }
+      if (rawCheckInTime === null && rawCheckOutTime === null) {
+        if (rawDurationMinutes !== null) {
+          throw new LedgerError(
+            'INVALID_BACKUP',
+            `收入“${title}”缺少开房与离场时间，不能包含时长字段`,
+          );
+        }
+      } else if (rawCheckInTime === null || rawCheckOutTime === null) {
+        throw new LedgerError('INVALID_BACKUP', `收入“${title}”的开房时间与离场时间必须成对出现`);
+      } else {
+        if (!isValidTimeString(rawCheckInTime) || !isValidTimeString(rawCheckOutTime)) {
+          throw new LedgerError('INVALID_BACKUP', `收入“${title}”的开房或离场时间格式无效`);
+        }
+        const computed = computeRoomSessionDuration(rawCheckInTime, rawCheckOutTime);
+        if (rawDurationMinutes !== null && rawDurationMinutes !== computed.durationMinutes) {
+          throw new LedgerError(
+            'INVALID_BACKUP',
+            `收入“${title}”的包间时长（${rawDurationMinutes}）与时段计算结果（${computed.durationMinutes}）不一致`,
+          );
+        }
+        checkInTime = rawCheckInTime;
+        checkOutTime = rawCheckOutTime;
+        durationMinutes = computed.durationMinutes;
       }
     } else {
       if (projectId !== null || quantity !== 1) {
@@ -351,6 +465,15 @@ export function validateBackupDocument(
       }
       if (refundOf === null || refundOf === id) {
         throw new LedgerError('INVALID_BACKUP', `退款“${title}”缺少有效的原支出关联`);
+      }
+      if (
+        paymentChannel !== null ||
+        roomName !== null ||
+        rawCheckInTime !== null ||
+        rawCheckOutTime !== null ||
+        rawDurationMinutes !== null
+      ) {
+        throw new LedgerError('INVALID_BACKUP', `退款“${title}”不能包含收入渠道或包间字段`);
       }
     }
 
@@ -368,6 +491,11 @@ export function validateBackupDocument(
       createdAt,
       updatedAt,
       ...foreignFields,
+      paymentChannel,
+      roomName,
+      checkInTime,
+      checkOutTime,
+      durationMinutes,
     };
     entryMap.set(id, record);
     entries.push(record);
@@ -442,13 +570,14 @@ export function validateBackupDocument(
     balanceCents: expectedBalanceCents,
   });
 
-  const document: BackupDocumentV2 = {
+  const document: BackupDocumentV3 = {
     format: BACKUP_FORMAT,
     version: BACKUP_VERSION,
     exportedAt,
     currency: baseCurrency,
     ledger,
     projects,
+    rooms,
     entries,
   };
 
@@ -461,6 +590,7 @@ export function validateBackupDocument(
     projectCount: projects.length,
     activeProjectCount,
     archivedProjectCount,
+    roomCount: rooms.length,
     entryCount: entries.length,
     expectedBalanceCents,
     totalIncomeCents,

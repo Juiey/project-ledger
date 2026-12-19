@@ -556,6 +556,9 @@ export function RestorePreviewSheetContent({
                     {summary.archivedProjectCount}）
                   </Text>
                 </LabeledContent>
+                <LabeledContent label="常用房间">
+                  <Text modifiers={[monospacedDigit()]}>{summary.roomCount} 个</Text>
+                </LabeledContent>
                 <LabeledContent label="流水笔数">
                   <Text modifiers={[monospacedDigit()]}>{summary.entryCount} 笔</Text>
                 </LabeledContent>

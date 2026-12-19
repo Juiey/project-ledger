@@ -47,15 +47,22 @@ import {
 } from '../../ledger/dates';
 import { formatCashDelta, formatCents } from '../../ledger/money';
 import {
+  formatRoomDisplayLabel,
+  paymentChannelLabel,
+} from '../../ledger/rules';
+import {
   type EntryFilter,
   type EntryKind,
   type EntryListItem,
   type EntryPageCursor,
   type EntryScopeFilter,
   type FilteredEntriesResult,
+  PAYMENT_CHANNELS,
+  type PaymentChannel,
   type ProjectSummary,
+  type RoomRecord,
 } from '../../ledger/types';
-import { EntryRow, FloatingAddButton } from '../shared/LedgerRows.ios';
+import { EntryRow, FloatingAddMenu } from '../shared/LedgerRows.ios';
 import {
   type EntriesFilterPreset,
   entryRoute,
@@ -67,6 +74,9 @@ import {
 const PAGE_SIZE = 50;
 const PROJECT_FILTER_ALL = '__all__';
 const PROJECT_FILTER_NONE = '__none__';
+const ROOM_FILTER_ALL = '__all__';
+const ROOM_FILTER_NONE = '__none__';
+const ROOM_TAG_PREFIX = 'room:';
 
 type EntriesScreenProps = {
   store: LedgerStore;
@@ -105,8 +115,12 @@ export function EntriesScreen({
   const [kindFilter, setKindFilter] = useState<EntryKind | 'all'>('all');
   const [datePreset, setDatePreset] = useState<DatePreset>('all');
   const [projectFilter, setProjectFilter] = useState<string>(PROJECT_FILTER_ALL);
+  const [channelFilter, setChannelFilter] = useState<PaymentChannel | 'all'>('all');
+  const [roomFilter, setRoomFilter] = useState<string>(ROOM_FILTER_ALL);
 
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
+  const [rooms, setRooms] = useState<RoomRecord[]>([]);
+  const [usedRoomNames, setUsedRoomNames] = useState<string[]>([]);
   const [result, setResult] = useState<FilteredEntriesResult | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadingMore, setLoadingMore] = useState(false);
@@ -124,6 +138,14 @@ export function EntriesScreen({
     setProjectFilter(nextScope === 'nonProject' ? PROJECT_FILTER_NONE : PROJECT_FILTER_ALL);
     setKindFilter(filterPreset.kind ?? 'all');
     setDatePreset(filterPreset.datePreset ?? 'all');
+    setChannelFilter(filterPreset.paymentChannel ?? 'all');
+    if (filterPreset.roomName === undefined) {
+      setRoomFilter(ROOM_FILTER_ALL);
+    } else if (filterPreset.roomName === null) {
+      setRoomFilter(ROOM_FILTER_NONE);
+    } else {
+      setRoomFilter(`${ROOM_TAG_PREFIX}${filterPreset.roomName}`);
+    }
   }, [filterPreset, searchState]);
 
   const todayStr = getTodayDateString();
@@ -136,33 +158,47 @@ export function EntriesScreen({
     } else if (projectFilter !== PROJECT_FILTER_ALL) {
       projectId = projectFilter;
     }
+    let roomName: string | null | undefined;
+    if (roomFilter === ROOM_FILTER_NONE) {
+      roomName = null;
+    } else if (roomFilter.startsWith(ROOM_TAG_PREFIX)) {
+      roomName = roomFilter.slice(ROOM_TAG_PREFIX.length);
+    }
     return {
       search: searchText.trim() || undefined,
       kind: kindFilter,
       scope: projectId === undefined ? scopeFilter : undefined,
       projectId,
+      paymentChannel: channelFilter,
+      roomName,
       startDate: range.startDate,
       endDate: range.endDate,
     };
-  }, [datePreset, kindFilter, projectFilter, scopeFilter, searchText, todayStr]);
+  }, [channelFilter, datePreset, kindFilter, projectFilter, roomFilter, scopeFilter, searchText, todayStr]);
 
   const hasActiveFilter =
     searchText.trim().length > 0 ||
     scopeFilter !== 'all' ||
     kindFilter !== 'all' ||
     datePreset !== 'all' ||
-    projectFilter !== PROJECT_FILTER_ALL;
+    projectFilter !== PROJECT_FILTER_ALL ||
+    channelFilter !== 'all' ||
+    roomFilter !== ROOM_FILTER_ALL;
 
   const loadInitial = useCallback(async () => {
     const reqId = ++reqIdRef.current;
     setError(null);
     try {
-      const [projList, page] = await Promise.all([
+      const [projList, page, roomList, usedNames] = await Promise.all([
         store.listProjects('all'),
         store.queryEntries(activeFilter, null, PAGE_SIZE),
+        store.listRooms(),
+        store.listUsedRoomNames(),
       ]);
       if (reqId !== reqIdRef.current) return;
       setProjects(projList);
+      setRooms(roomList);
+      setUsedRoomNames(usedNames);
       setResult(page);
       onPreloadProjects?.(projList.slice(0, 12));
       onPreloadEntries?.(page.items.slice(0, 20));
@@ -216,6 +252,8 @@ export function EntriesScreen({
     setKindFilter('all');
     setDatePreset('all');
     setProjectFilter(PROJECT_FILTER_ALL);
+    setChannelFilter('all');
+    setRoomFilter(ROOM_FILTER_ALL);
   }, [searchState]);
 
   const handleScopeChange = useCallback((next: EntryScopeFilter) => {
@@ -240,6 +278,30 @@ export function EntriesScreen({
     }
   }, []);
 
+  const roomOptions = useMemo(() => {
+    const seen = new Set<string>();
+    const list: string[] = [];
+    for (const r of rooms) {
+      if (!seen.has(r.name)) {
+        seen.add(r.name);
+        list.push(r.name);
+      }
+    }
+    for (const name of usedRoomNames) {
+      if (!seen.has(name)) {
+        seen.add(name);
+        list.push(name);
+      }
+    }
+    if (roomFilter.startsWith(ROOM_TAG_PREFIX)) {
+      const selectedName = roomFilter.slice(ROOM_TAG_PREFIX.length);
+      if (selectedName && !seen.has(selectedName)) {
+        list.push(selectedName);
+      }
+    }
+    return list;
+  }, [roomFilter, rooms, usedRoomNames]);
+
   const filterSummaryChips = useMemo(() => {
     const parts: string[] = [];
     if (projectFilter === PROJECT_FILTER_NONE) {
@@ -255,22 +317,32 @@ export function EntriesScreen({
     if (kindFilter !== 'all') {
       parts.push(kindFilter === 'expense' ? '仅支出' : kindFilter === 'income' ? '仅收入' : '仅退款');
     }
+    if (channelFilter !== 'all') {
+      parts.push(paymentChannelLabel(channelFilter));
+    }
+    if (roomFilter === ROOM_FILTER_NONE) {
+      parts.push('非包间');
+    } else if (roomFilter.startsWith(ROOM_TAG_PREFIX)) {
+      parts.push(formatRoomDisplayLabel(roomFilter.slice(ROOM_TAG_PREFIX.length)));
+    }
     if (datePreset !== 'all') {
       parts.push(
-        datePreset === 'thisWeek'
-          ? '本周'
-          : datePreset === 'thisMonth'
-            ? '本月'
-            : datePreset === 'lastMonth'
-              ? '上月'
-              : '近 30 天',
+        datePreset === 'today'
+          ? '今日'
+          : datePreset === 'thisWeek'
+            ? '本周'
+            : datePreset === 'thisMonth'
+              ? '本月'
+              : datePreset === 'lastMonth'
+                ? '上月'
+                : '近 30 天',
       );
     }
     if (searchText.trim().length > 0) {
       parts.push(`“${searchText.trim()}”`);
     }
     return parts.join(' · ');
-  }, [datePreset, kindFilter, projectFilter, projects, scopeFilter, searchText]);
+  }, [channelFilter, datePreset, kindFilter, projectFilter, projects, roomFilter, scopeFilter, searchText]);
 
   const grouped = useMemo(() => groupByDate(result?.items ?? []), [result?.items]);
 
@@ -307,6 +379,7 @@ export function EntriesScreen({
             selection={datePreset}
             onSelectionChange={val => {
               if (
+                val === 'today' ||
                 val === 'all' ||
                 val === 'thisWeek' ||
                 val === 'thisMonth' ||
@@ -318,6 +391,7 @@ export function EntriesScreen({
             }}
             modifiers={[pickerStyle('inline')]}>
             <Text modifiers={[tag('all')]}>全部日期</Text>
+            <Text modifiers={[tag('today')]}>今日</Text>
             <Text modifiers={[tag('thisWeek')]}>本周</Text>
             <Text modifiers={[tag('thisMonth')]}>本月</Text>
             <Text modifiers={[tag('lastMonth')]}>上月</Text>
@@ -325,6 +399,52 @@ export function EntriesScreen({
           </Picker>
 
           <Divider />
+
+          <Menu label="按收款渠道" systemImage="creditcard">
+            <Picker
+              label="收款渠道"
+              selection={channelFilter}
+              onSelectionChange={val => {
+                if (
+                  val === 'all' ||
+                  val === 'cash' ||
+                  val === 'wechat' ||
+                  val === 'alipay' ||
+                  val === 'douyin' ||
+                  val === 'meituan'
+                ) {
+                  setChannelFilter(val);
+                }
+              }}
+              modifiers={[pickerStyle('inline')]}>
+              <Text modifiers={[tag('all')]}>全部渠道</Text>
+              {PAYMENT_CHANNELS.map(ch => (
+                <Text key={ch} modifiers={[tag(ch)]}>
+                  {paymentChannelLabel(ch)}
+                </Text>
+              ))}
+            </Picker>
+          </Menu>
+
+          <Menu label="按房间号" systemImage="door.left.hand.closed">
+            <Picker
+              label="房间号"
+              selection={roomFilter}
+              onSelectionChange={val => {
+                if (typeof val === 'string') {
+                  setRoomFilter(val);
+                }
+              }}
+              modifiers={[pickerStyle('inline')]}>
+              <Text modifiers={[tag(ROOM_FILTER_ALL)]}>全部房间</Text>
+              <Text modifiers={[tag(ROOM_FILTER_NONE)]}>非包间记录</Text>
+              {roomOptions.map(name => (
+                <Text key={name} modifiers={[tag(`${ROOM_TAG_PREFIX}${name}`)]}>
+                  {formatRoomDisplayLabel(name)}
+                </Text>
+              ))}
+            </Picker>
+          </Menu>
 
           <Menu label="按项目筛选" systemImage="folder">
             <Picker
@@ -409,7 +529,7 @@ export function EntriesScreen({
         alignment="bottomTrailing"
         modifiers={[
           searchable(searchState, {
-            prompt: '搜索物品、商家、备注或项目',
+            prompt: '搜索名称、房间号、商家、备注或项目',
             onChange: setSearchText,
           }),
         ]}>
@@ -566,10 +686,11 @@ export function EntriesScreen({
           </Section>
         ) : null}
       </List>
-        <FloatingAddButton
+        <FloatingAddMenu
           label="记一笔"
           accessibilityText="新增流水"
-          onPress={() => actions.openCreateEntry()}
+          onPressIncome={() => actions.openCreateEntry({ initialKind: 'income' })}
+          onPressExpense={() => actions.openCreateEntry({ initialKind: 'expense' })}
         />
       </ZStack>
       {toolbarContent}

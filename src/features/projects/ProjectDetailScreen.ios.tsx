@@ -38,14 +38,14 @@ import {
   textSelection,
   tint,
 } from '@expo/ui/swift-ui/modifiers';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { type LedgerStore } from '../../db/ledger-store';
 import { type CurrencyCode, DEFAULT_CURRENCY } from '../../ledger/currencies';
 import { getTodayDateString } from '../../ledger/dates';
-import { formatCents } from '../../ledger/money';
+import { formatCashDelta, formatCents } from '../../ledger/money';
 import { type EntryListItem, type ProjectSummary } from '../../ledger/types';
-import { EntryRow, FloatingAddButton } from '../shared/LedgerRows.ios';
+import { EntryRow, FloatingAddMenu } from '../shared/LedgerRows.ios';
 import {
   entryRoute,
   getErrorMessage,
@@ -76,7 +76,7 @@ export function ProjectDetailScreen({
   const [project, setProject] = useState<ProjectSummary | null>(initialProject ?? null);
   const [expenses, setExpenses] = useState<EntryListItem[]>([]);
   const [timeline, setTimeline] = useState<EntryListItem[]>([]);
-  const [viewMode, setViewMode] = useState<'purchases' | 'timeline'>('purchases');
+  const [viewMode, setViewMode] = useState<'timeline' | 'incomes' | 'purchases'>('timeline');
   const [loading, setLoading] = useState(!initialProject);
   const [entriesLoaded, setEntriesLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -131,6 +131,18 @@ export function ProjectDetailScreen({
     }
   }, [project, store]);
 
+  const handleAddIncome = useCallback(() => {
+    if (!project) return;
+    if (project.archivedAt !== null) {
+      setArchivedAlertOpen(true);
+      return;
+    }
+    actions.openCreateEntry({
+      initialKind: 'income',
+      prefillProjectId: project.id,
+    });
+  }, [actions, project]);
+
   const handleAddExpense = useCallback(() => {
     if (!project) return;
     if (project.archivedAt !== null) {
@@ -150,7 +162,11 @@ export function ProjectDetailScreen({
   const progressTint = isArchived ? 'gray' : isOverBudget ? 'red' : isNearLimit ? 'orange' : 'blue';
 
   const titleText = project?.name ?? initialProject?.name ?? '项目详情';
-  const activeRecords = viewMode === 'purchases' ? expenses : timeline;
+  const incomes = useMemo(() => timeline.filter(item => item.kind === 'income'), [timeline]);
+  const activeRecords =
+    viewMode === 'timeline' ? timeline : viewMode === 'incomes' ? incomes : expenses;
+  const hasIncome = (project?.incomeCents ?? 0) > 0 || (project?.incomeCount ?? 0) > 0;
+  const isProfitPositive = (project?.netProfitCents ?? 0) >= 0;
 
   const body =
     loading && !project && !error ? (
@@ -252,7 +268,7 @@ export function ProjectDetailScreen({
                   font({ textStyle: 'footnote' }),
                   foregroundStyle({ type: 'hierarchical', style: 'secondary' }),
                 ]}>
-                该项目已归档。历史记录与资金余额不受影响，仍可进入原支出登记退款；如需新增支出请先恢复项目。
+                该项目已归档。历史记录与资金余额不受影响，仍可进入原支出登记退款；如需新增收支请先恢复项目。
               </Text>
               <Button
                 label="恢复项目"
@@ -263,6 +279,69 @@ export function ProjectDetailScreen({
           ) : null}
         </Section>
 
+        {hasIncome ? (
+          <Section title="收入与回本">
+            <VStack alignment="leading" spacing={10} modifiers={[padding({ vertical: 6 })]}>
+              <Text
+                modifiers={[
+                  font({ textStyle: 'subheadline' }),
+                  foregroundStyle({ type: 'hierarchical', style: 'secondary' }),
+                ]}>
+                项目净盈亏
+              </Text>
+
+              <Text
+                modifiers={[
+                  font({ textStyle: 'largeTitle', weight: 'bold' }),
+                  monospacedDigit(),
+                  lineLimit(1),
+                  minimumScaleFactor(0.7),
+                  textSelection(true),
+                  foregroundStyle(isProfitPositive ? 'green' : 'primary'),
+                ]}>
+                {formatCashDelta(project.netProfitCents, currency)}
+              </Text>
+
+              <ProgressView
+                value={project.paybackProgressValue}
+                modifiers={[
+                  progressViewStyle('linear'),
+                  tint(project.paybackPercent >= 100 ? 'green' : 'blue'),
+                ]}
+              />
+            </VStack>
+
+            <LabeledContent label="项目累计收入">
+              <Text
+                modifiers={[
+                  monospacedDigit(),
+                  foregroundStyle('green'),
+                  textSelection(true),
+                ]}>
+                {formatCents(project.incomeCents, currency)}
+              </Text>
+            </LabeledContent>
+            <LabeledContent label="项目净成本">
+              <Text modifiers={[monospacedDigit(), textSelection(true)]}>
+                {formatCents(project.costCents, currency)}
+              </Text>
+            </LabeledContent>
+            <LabeledContent label="回本进度">
+              <Text
+                modifiers={[
+                  monospacedDigit(),
+                  foregroundStyle(
+                    project.paybackPercent >= 100
+                      ? 'green'
+                      : { type: 'hierarchical', style: 'secondary' },
+                  ),
+                ]}>
+                {project.paybackPercent}%
+              </Text>
+            </LabeledContent>
+          </Section>
+        ) : null}
+
         <Section
           title="记录明细"
           footer={
@@ -270,7 +349,9 @@ export function ProjectDetailScreen({
               <Text>
                 {viewMode === 'purchases'
                   ? '“购买与费用”将每笔购买合并为一行，直接展示实付、已退和物品净成本。'
-                  : '“全部流水”按实际付款与到账日期分别列出原支出和每一笔退款，便于核对账单。'}
+                  : viewMode === 'incomes'
+                    ? '“收入”列出归属该项目的全部收款记录，用于核对回本与营收进度。'
+                    : '“全部流水”按实际付款与到账日期分别列出收入、原支出和每一笔退款，便于核对账单。'}
               </Text>
             </VStack>
           }>
@@ -278,16 +359,19 @@ export function ProjectDetailScreen({
             label="显示方式"
             selection={viewMode}
             onSelectionChange={val => {
-              if (val === 'purchases' || val === 'timeline') {
+              if (val === 'timeline' || val === 'incomes' || val === 'purchases') {
                 setViewMode(val);
               }
             }}
             modifiers={[pickerStyle('segmented')]}>
+            <Text modifiers={[tag('timeline')]}>
+              全部流水（{entriesLoaded ? timeline.length : project.expenseCount + project.incomeCount}）
+            </Text>
+            <Text modifiers={[tag('incomes')]}>
+              收入（{entriesLoaded ? incomes.length : project.incomeCount}）
+            </Text>
             <Text modifiers={[tag('purchases')]}>
               购买与费用（{entriesLoaded ? expenses.length : project.expenseCount}）
-            </Text>
-            <Text modifiers={[tag('timeline')]}>
-              全部流水（{entriesLoaded ? timeline.length : project.expenseCount}）
             </Text>
           </Picker>
 
@@ -311,13 +395,17 @@ export function ProjectDetailScreen({
                 ]}>
                 {isArchived
                   ? '该项目下暂无记录。'
-                  : '该项目还没有支出记录，点右下角“＋”直接给这个项目记一笔。'}
+                  : viewMode === 'incomes'
+                    ? '该项目还没有收入记录，点右下角“＋”直接给这个项目记收入。'
+                    : viewMode === 'purchases'
+                      ? '该项目还没有支出记录，点右下角“＋”直接给这个项目记支出。'
+                      : '该项目还没有流水记录，点右下角“＋”直接给这个项目记收入或支出。'}
               </Text>
               {!isArchived ? (
                 <Button
-                  label="给当前项目记一笔"
+                  label={viewMode === 'incomes' ? '给当前项目记收入' : '给当前项目记一笔'}
                   systemImage="plus.circle"
-                  onPress={handleAddExpense}
+                  onPress={viewMode === 'incomes' ? handleAddIncome : handleAddExpense}
                 />
               ) : null}
             </VStack>
@@ -336,11 +424,12 @@ export function ProjectDetailScreen({
           )}
         </Section>
       </List>
-        <FloatingAddButton
-          label="记支出"
-          accessibilityText="给当前项目记支出"
+        <FloatingAddMenu
+          label="记一笔"
+          accessibilityText="给当前项目记收入或支出"
           isDisabled={!project}
-          onPress={handleAddExpense}
+          onPressIncome={handleAddIncome}
+          onPressExpense={handleAddExpense}
         />
       </ZStack>
     );
@@ -384,7 +473,7 @@ export function ProjectDetailScreen({
           />
         </Alert.Actions>
         <Alert.Message>
-          <Text>已归档项目不能直接新增支出，是否先恢复该项目？</Text>
+          <Text>已归档项目不能直接新增收支，是否先恢复该项目？</Text>
         </Alert.Message>
       </Alert>
 

@@ -291,3 +291,220 @@ test('evaluateBackupReminder handles empty, unbacked, recent, overdue, and high-
   assert.equal(busy.shouldRemind, true);
   assert.equal(busy.newEntriesSinceLastExport, 15);
 });
+
+test('getRevenueAnalytics aggregates all 6 DatePresets, 5 channels + null legacy, cross-midnight occurredOn, and rooms', async () => {
+  const { store } = await createTestStore({ getToday: () => '2026-12-14' });
+  try {
+    await store.initializeLedger({ openingCents: 500_000, openedOn: '2026-10-01' });
+    const chess = await store.createProject({ id: 'p-chess', name: '棋牌室', budgetCents: 300_000 });
+
+    // Expenses must never pollute revenue analytics
+    await store.saveExpense({
+      id: 'exp-ignore',
+      title: '茶水采购',
+      amountCents: 10_000,
+      projectId: chess.id,
+      occurredOn: '2026-12-14',
+    });
+
+    // lastMonth (outside last30Days 2026-11-15..2026-12-14): cash 10_000, room 888, 120m
+    await store.saveIncome({
+      id: 'inc-nov-1',
+      title: '',
+      amountCents: 10_000,
+      projectId: chess.id,
+      paymentChannel: 'cash',
+      roomName: '888',
+      checkInTime: '14:00',
+      checkOutTime: '16:00',
+      occurredOn: '2026-11-10',
+    });
+
+    // lastMonth & inside last30Days: legacy null channel, non-room, 5_000
+    await store.saveIncome({
+      id: 'inc-nov-legacy',
+      title: '历史手工收款',
+      amountCents: 5_000,
+      occurredOn: '2026-11-20',
+    });
+
+    // thisMonth (not thisWeek): meituan 15_000, room VIP包, 180m (custom title to verify room search!)
+    await store.saveIncome({
+      id: 'inc-dec-meituan',
+      title: '美团团购核销',
+      amountCents: 15_000,
+      projectId: chess.id,
+      paymentChannel: 'meituan',
+      roomName: 'VIP包',
+      checkInTime: '19:00',
+      checkOutTime: '22:00',
+      occurredOn: '2026-12-03',
+    });
+
+    // today (2026-12-14, Monday -> inside today, thisWeek, thisMonth, last30Days, all):
+    // Cross-midnight 22:00 -> 02:30 (270m) attributed to occurredOn = 2026-12-14
+    await store.saveIncome({
+      id: 'inc-today-wechat',
+      title: '',
+      amountCents: 28_000,
+      projectId: chess.id,
+      paymentChannel: 'wechat',
+      roomName: '888',
+      checkInTime: '22:00',
+      checkOutTime: '02:30',
+      occurredOn: '2026-12-14',
+    });
+    await store.saveIncome({
+      id: 'inc-today-douyin',
+      title: '',
+      amountCents: 18_000,
+      projectId: chess.id,
+      paymentChannel: 'douyin',
+      roomName: '888',
+      checkInTime: '13:00',
+      checkOutTime: '17:00',
+      occurredOn: '2026-12-14',
+    });
+    await store.saveIncome({
+      id: 'inc-today-alipay',
+      title: '吧台茶水',
+      amountCents: 6_000,
+      paymentChannel: 'alipay',
+      occurredOn: '2026-12-14',
+    });
+
+    // 1. today
+    const today = await store.getRevenueAnalytics('today');
+    assert.equal(today.startDate, '2026-12-14');
+    assert.equal(today.endDate, '2026-12-14');
+    assert.equal(today.totalIncomeCents, 52_000);
+    assert.equal(today.incomeCount, 3);
+    assert.equal(today.sessionCount, 2);
+    assert.equal(today.totalDurationMinutes, 510);
+    assert.deepEqual(
+      today.channels.map(c => [c.channel, c.incomeCents, c.entryCount]),
+      [
+        ['cash', 0, 0],
+        ['wechat', 28_000, 1],
+        ['alipay', 6_000, 1],
+        ['douyin', 18_000, 1],
+        ['meituan', 0, 0],
+      ],
+    );
+    assert.deepEqual(
+      today.rooms.map(r => [r.roomName, r.incomeCents, r.sessionCount, r.totalDurationMinutes]),
+      [
+        ['888', 46_000, 2, 510],
+        [null, 6_000, 0, 0],
+      ],
+    );
+    assert.ok(['888', '888房'].includes(today.rooms[0].label));
+    assert.equal(today.rooms[1].label, '非包间收入');
+
+    // 2. thisWeek (2026-12-14..2026-12-20 matches today here)
+    const thisWeek = await store.getRevenueAnalytics('thisWeek');
+    assert.equal(thisWeek.startDate, '2026-12-14');
+    assert.equal(thisWeek.endDate, '2026-12-20');
+    assert.equal(thisWeek.totalIncomeCents, 52_000);
+
+    // 3. thisMonth
+    const thisMonth = await store.getRevenueAnalytics('thisMonth');
+    assert.equal(thisMonth.totalIncomeCents, 67_000);
+    assert.equal(thisMonth.incomeCount, 4);
+    assert.equal(thisMonth.sessionCount, 3);
+    assert.equal(thisMonth.totalDurationMinutes, 690);
+
+    // 4. lastMonth (includes historical null channel!)
+    const lastMonth = await store.getRevenueAnalytics('lastMonth');
+    assert.equal(lastMonth.totalIncomeCents, 15_000);
+    assert.equal(lastMonth.incomeCount, 2);
+    assert.equal(lastMonth.sessionCount, 1);
+    assert.equal(lastMonth.totalDurationMinutes, 120);
+    const nullChannel = lastMonth.channels.find(c => c.channel === null);
+    assert.ok(nullChannel);
+    assert.equal(nullChannel.label, '未指定渠道（历史）');
+    assert.equal(nullChannel.incomeCents, 5_000);
+    assert.equal(nullChannel.entryCount, 1);
+
+    // 5. last30Days (2026-11-15..2026-12-14)
+    const last30 = await store.getRevenueAnalytics('last30Days');
+    assert.equal(last30.totalIncomeCents, 72_000);
+    assert.equal(last30.incomeCount, 5);
+    assert.equal(last30.sessionCount, 3);
+    assert.equal(last30.totalDurationMinutes, 690);
+
+    // 6. all
+    const all = await store.getRevenueAnalytics('all');
+    assert.equal(all.totalIncomeCents, 82_000);
+    assert.equal(all.incomeCount, 6);
+    assert.equal(all.sessionCount, 4);
+    assert.equal(all.totalDurationMinutes, 810);
+
+    // 7. queryEntries by paymentChannel, roomName (string & null), and search by roomName
+    const byWechat = await store.queryEntries({ paymentChannel: 'wechat' });
+    assert.equal(byWechat.totalCount, 1);
+    assert.equal(byWechat.filteredIncomeCents, 28_000);
+    assert.equal(byWechat.items[0].id, 'inc-today-wechat');
+
+    const byRoom888 = await store.queryEntries({ roomName: '888' });
+    assert.equal(byRoom888.totalCount, 3);
+    assert.equal(byRoom888.filteredIncomeCents, 56_000);
+
+    const nonRoomIncomes = await store.queryEntries({ kind: 'income', roomName: null });
+    assert.equal(nonRoomIncomes.totalCount, 2);
+    assert.equal(nonRoomIncomes.filteredIncomeCents, 11_000);
+
+    const searchVipRoom = await store.queryEntries({ search: 'VIP包' });
+    assert.equal(searchVipRoom.totalCount, 1);
+    assert.equal(searchVipRoom.items[0].id, 'inc-dec-meituan');
+    assert.equal(searchVipRoom.filteredIncomeCents, 15_000);
+
+    // 8. LIKE wildcards (%, _, \) in roomName are escaped properly in search,
+    // and roomName: null with checkInTime/checkOutTime counts in sessionCount & totalDurationMinutes
+    await store.saveIncome({
+      id: 'inc-wildcard-room',
+      title: '特殊房包场',
+      amountCents: 9_000,
+      paymentChannel: 'cash',
+      roomName: 'VIP_100%\\包',
+      occurredOn: '2026-12-14',
+    });
+    await store.saveIncome({
+      id: 'inc-timed-nonroom',
+      title: '散台计时',
+      amountCents: 4_000,
+      paymentChannel: 'cash',
+      roomName: null,
+      checkInTime: '15:00',
+      checkOutTime: '16:30',
+      occurredOn: '2026-12-14',
+    });
+
+    const escPct = await store.queryEntries({ search: '100%' });
+    assert.equal(escPct.totalCount, 1);
+    assert.equal(escPct.items[0].id, 'inc-wildcard-room');
+
+    const escUnderscore = await store.queryEntries({ search: 'VIP_100' });
+    assert.equal(escUnderscore.totalCount, 1);
+    assert.equal(escUnderscore.items[0].id, 'inc-wildcard-room');
+
+    const escBackslash = await store.queryEntries({ search: '\\包' });
+    assert.equal(escBackslash.totalCount, 1);
+    assert.equal(escBackslash.items[0].id, 'inc-wildcard-room');
+
+    const todayWithExtras = await store.getRevenueAnalytics('today');
+    assert.equal(todayWithExtras.totalIncomeCents, 65_000);
+    assert.equal(todayWithExtras.incomeCount, 5);
+    assert.equal(todayWithExtras.sessionCount, 4); // 2 (888) + 1 (VIP_100%\包) + 1 (timed non-room)
+    assert.equal(todayWithExtras.totalDurationMinutes, 600); // 510 + 90
+    const nonRoomBucket = todayWithExtras.rooms.find(r => r.roomName === null);
+    assert.ok(nonRoomBucket);
+    assert.equal(nonRoomBucket.label, '非包间收入');
+    assert.equal(nonRoomBucket.incomeCents, 10_000);
+    assert.equal(nonRoomBucket.entryCount, 2);
+    assert.equal(nonRoomBucket.sessionCount, 1);
+    assert.equal(nonRoomBucket.totalDurationMinutes, 90);
+  } finally {
+    await store.close();
+  }
+});

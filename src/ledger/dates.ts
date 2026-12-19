@@ -1,4 +1,7 @@
+import { LedgerError } from './types';
+
 const DATE_STRING_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+export const TIME_STRING_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
 
 export function isValidDateString(value: string): boolean {
   const match = DATE_STRING_RE.exec(value);
@@ -85,12 +88,15 @@ export function getMonthDateRange(year: number, month: number): { start: string;
   };
 }
 
-export type DatePreset = 'all' | 'thisWeek' | 'thisMonth' | 'lastMonth' | 'last30Days';
+export type DatePreset = 'today' | 'all' | 'thisWeek' | 'thisMonth' | 'lastMonth' | 'last30Days';
 
 export function resolveDatePresetRange(
   preset: DatePreset,
   todayStr: string = getTodayDateString(),
 ): { startDate: string | null; endDate: string | null } {
+  if (preset === 'today') {
+    return { startDate: todayStr, endDate: todayStr };
+  }
   if (preset === 'all') {
     return { startDate: null, endDate: null };
   }
@@ -245,4 +251,98 @@ export function formatTimestampLocal(isoOrMs: string | number): string {
   const hh = String(d.getHours()).padStart(2, '0');
   const mm = String(d.getMinutes()).padStart(2, '0');
   return `${y}-${m}-${day} ${hh}:${mm}`;
+}
+
+export function isValidTimeString(value: string): boolean {
+  return TIME_STRING_RE.test(value);
+}
+
+export function parseTimeToMinutes(hhmm: string): number {
+  const match = TIME_STRING_RE.exec(hhmm);
+  if (!match) {
+    throw new LedgerError('INVALID_INPUT', '时间格式无效，请使用 HH:mm');
+  }
+  return Number(match[1]) * 60 + Number(match[2]);
+}
+
+export function dateToTimeString(date: Date): string {
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+export function timeStringToLocalDate(
+  hhmm: string,
+  baseDateStr: string = getTodayDateString(),
+): Date {
+  const totalMinutes = parseTimeToMinutes(hhmm);
+  const hours = Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
+  const match = DATE_STRING_RE.exec(baseDateStr);
+  if (!match) {
+    const now = new Date();
+    return new Date(now.getFullYear(), now.getMonth(), now.getDate(), hours, mins, 0, 0);
+  }
+  return new Date(Number(match[1]), Number(match[2]) - 1, Number(match[3]), hours, mins, 0, 0);
+}
+
+export function subtractMinutesFromTimeString(hhmm: string, deltaMinutes: number): string {
+  const startMinutes = parseTimeToMinutes(hhmm);
+  const safeDelta = Math.trunc(deltaMinutes);
+  const shifted = (((startMinutes - safeDelta) % 1440) + 1440) % 1440;
+  const hh = String(Math.floor(shifted / 60)).padStart(2, '0');
+  const mm = String(shifted % 60).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
+export function computeRoomSessionDuration(
+  checkInTime: string,
+  checkOutTime: string,
+): { durationMinutes: number; isCrossMidnight: boolean } {
+  const start = parseTimeToMinutes(checkInTime);
+  const end = parseTimeToMinutes(checkOutTime);
+  if (end > start) {
+    return {
+      durationMinutes: end - start,
+      isCrossMidnight: false,
+    };
+  }
+  return {
+    durationMinutes: 1440 - start + end,
+    isCrossMidnight: true,
+  };
+}
+
+export function formatDurationMinutes(durationMinutes: number): string {
+  const safe = Math.max(0, Math.trunc(durationMinutes));
+  const h = Math.floor(safe / 60);
+  const m = safe % 60;
+  if (h >= 1 && m > 0) {
+    return `${h}小时${m}分`;
+  }
+  if (h >= 1 && m === 0) {
+    return `${h}小时`;
+  }
+  return `${m}分钟`;
+}
+
+export function formatCheckOutPreview(checkInTime: string, checkOutTime: string): string {
+  const { durationMinutes, isCrossMidnight } = computeRoomSessionDuration(checkInTime, checkOutTime);
+  const durationText = formatDurationMinutes(durationMinutes);
+  return isCrossMidnight
+    ? `次日 ${checkOutTime} · 共 ${durationText}`
+    : `${checkOutTime} · 共 ${durationText}`;
+}
+
+export function formatRoomSessionRange(
+  checkInTime: string,
+  checkOutTime: string,
+  durationMinutes?: number | null,
+): string {
+  const computed = computeRoomSessionDuration(checkInTime, checkOutTime);
+  const mins = durationMinutes ?? computed.durationMinutes;
+  const durationText = formatDurationMinutes(mins);
+  return computed.isCrossMidnight
+    ? `${checkInTime}-次日 ${checkOutTime}（${durationText}）`
+    : `${checkInTime}-${checkOutTime}（${durationText}）`;
 }

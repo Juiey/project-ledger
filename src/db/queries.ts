@@ -10,7 +10,14 @@ import {
   computeProgressValue,
   computeUsagePercent,
 } from '../ledger/money';
-import { assertLedgerAccountingIdentity, sortOverviewProjects } from '../ledger/rules';
+import {
+  assertLedgerAccountingIdentity,
+  CHANNEL_COLOR_MAP,
+  formatRoomDisplayLabel,
+  isPaymentChannel,
+  paymentChannelLabel,
+  sortOverviewProjects,
+} from '../ledger/rules';
 import {
   type EntryDetail,
   type EntryFilter,
@@ -24,8 +31,14 @@ import {
   type LedgerConfig,
   type LedgerOverview,
   type MonthlyExpensePoint,
+  PAYMENT_CHANNELS,
+  type PaymentChannel,
   type ProjectRecord,
   type ProjectSummary,
+  type RevenueAnalytics,
+  type RevenueChannelSummary,
+  type RevenueRoomSummary,
+  type RoomRecord,
 } from '../ledger/types';
 import { type SqlBindValue, type SqlConnection } from './sqlite';
 
@@ -45,6 +58,8 @@ type ProjectSummaryRow = {
   updated_at: number;
   cost_cents: number;
   expense_count: number;
+  income_cents: number;
+  income_count: number;
   last_occurred_on: string | null;
   last_activity_at: number | null;
 };
@@ -65,16 +80,30 @@ type EntryListRow = {
   original_currency: string | null;
   original_amount_cents: number | null;
   exchange_rate: string | null;
+  payment_channel: string | null;
+  room_name: string | null;
+  check_in_time: string | null;
+  check_out_time: string | null;
+  duration_minutes: number | null;
   effective_project_id: string | null;
   effective_project_name: string | null;
   effective_project_archived_at: number | null;
   cash_delta: number;
   cost_delta: number;
+  income_delta: number;
   refunded_cents: number;
   refund_count: number;
   original_title: string | null;
   parent_amount_cents: number | null;
   original_occurred_on: string | null;
+};
+
+type RoomRow = {
+  id: string;
+  name: string;
+  sort_order: number;
+  created_at: number;
+  updated_at: number;
 };
 
 type CashSummaryRow = {
@@ -101,6 +130,21 @@ function mapProjectSummaryRow(row: ProjectSummaryRow): ProjectSummary {
   const costCents = row.cost_cents;
   const remainingCents = row.budget_cents - costCents;
   const overBudgetCents = remainingCents < 0 ? -remainingCents : 0;
+  const incomeCents = row.income_cents;
+  const netProfitCents = incomeCents - costCents;
+  const paybackPercent =
+    costCents > 0
+      ? Math.round((incomeCents / costCents) * 100)
+      : incomeCents > 0
+        ? 100
+        : 0;
+  const paybackProgressValue =
+    costCents > 0
+      ? Math.min(1, Math.max(0, incomeCents / costCents))
+      : incomeCents > 0
+        ? 1
+        : 0;
+
   return {
     id: row.id,
     name: row.name,
@@ -114,6 +158,11 @@ function mapProjectSummaryRow(row: ProjectSummaryRow): ProjectSummary {
     usagePercent: computeUsagePercent(costCents, row.budget_cents),
     progressValue: computeProgressValue(costCents, row.budget_cents),
     expenseCount: row.expense_count,
+    incomeCents,
+    incomeCount: row.income_count,
+    netProfitCents,
+    paybackPercent,
+    paybackProgressValue,
     lastOccurredOn: row.last_occurred_on,
     lastActivityAt: row.last_activity_at,
   };
@@ -138,11 +187,17 @@ function mapEntryListRow(row: EntryListRow): EntryListItem {
     originalCurrency: isSupportedCurrency(row.original_currency) ? row.original_currency : null,
     originalAmountCents: row.original_amount_cents ?? null,
     exchangeRate: row.exchange_rate ?? null,
+    paymentChannel: isPaymentChannel(row.payment_channel) ? row.payment_channel : null,
+    roomName: row.room_name ?? null,
+    checkInTime: row.check_in_time ?? null,
+    checkOutTime: row.check_out_time ?? null,
+    durationMinutes: row.duration_minutes ?? null,
     effectiveProjectId: row.effective_project_id,
     effectiveProjectName: row.effective_project_name,
     effectiveProjectArchived: row.effective_project_archived_at !== null,
     cashDeltaCents: row.cash_delta,
     costDeltaCents: row.cost_delta,
+    incomeDeltaCents: row.income_delta,
     refundedCents,
     netCostCents,
     refundCount: row.kind === 'expense' ? row.refund_count : 0,
@@ -170,11 +225,17 @@ SELECT
   e.original_currency,
   e.original_amount_cents,
   e.exchange_rate,
+  e.payment_channel,
+  e.room_name,
+  e.check_in_time,
+  e.check_out_time,
+  e.duration_minutes,
   ef.effective_project_id,
   p.name AS effective_project_name,
   p.archived_at AS effective_project_archived_at,
   ef.cash_delta,
   ef.cost_delta,
+  ef.income_delta,
   COALESCE(ref_agg.refunded_cents, 0) AS refunded_cents,
   COALESCE(ref_agg.refund_count, 0) AS refund_count,
   orig.title AS original_title,
@@ -291,6 +352,8 @@ export async function listProjectSummaries(
       p.updated_at,
       COALESCE(SUM(ef.cost_delta), 0) AS cost_cents,
       COALESCE(SUM(CASE WHEN ef.kind = 'expense' THEN 1 ELSE 0 END), 0) AS expense_count,
+      COALESCE(SUM(ef.income_delta), 0) AS income_cents,
+      COALESCE(SUM(CASE WHEN ef.kind = 'income' THEN 1 ELSE 0 END), 0) AS income_count,
       MAX(ef.occurred_on) AS last_occurred_on,
       MAX(e.created_at) AS last_activity_at
     FROM projects AS p
@@ -323,6 +386,8 @@ export async function getProjectSummary(
       p.updated_at,
       COALESCE(SUM(ef.cost_delta), 0) AS cost_cents,
       COALESCE(SUM(CASE WHEN ef.kind = 'expense' THEN 1 ELSE 0 END), 0) AS expense_count,
+      COALESCE(SUM(ef.income_delta), 0) AS income_cents,
+      COALESCE(SUM(CASE WHEN ef.kind = 'income' THEN 1 ELSE 0 END), 0) AS income_count,
       MAX(ef.occurred_on) AS last_occurred_on,
       MAX(e.created_at) AS last_activity_at
     FROM projects AS p
@@ -483,6 +548,20 @@ export async function queryFilteredEntries(
     baseConditions.push('ef.effective_project_id IS NULL');
   }
 
+  if (filter.paymentChannel && filter.paymentChannel !== 'all') {
+    baseConditions.push('e.payment_channel = ?');
+    baseParams.push(filter.paymentChannel);
+  }
+
+  if (filter.roomName !== undefined) {
+    if (filter.roomName === null) {
+      baseConditions.push('e.room_name IS NULL');
+    } else {
+      baseConditions.push('e.room_name = ?');
+      baseParams.push(filter.roomName);
+    }
+  }
+
   if (filter.startDate) {
     baseConditions.push('e.occurred_on >= ?');
     baseParams.push(filter.startDate);
@@ -497,9 +576,9 @@ export async function queryFilteredEntries(
   if (searchTerm.length > 0) {
     const pattern = `%${escapeLikePattern(searchTerm)}%`;
     baseConditions.push(
-      `(e.title LIKE ? ESCAPE '\\' OR COALESCE(e.merchant, '') LIKE ? ESCAPE '\\' OR COALESCE(e.note, '') LIKE ? ESCAPE '\\' OR COALESCE(p.name, '') LIKE ? ESCAPE '\\' OR COALESCE(orig.title, '') LIKE ? ESCAPE '\\')`,
+      `(e.title LIKE ? ESCAPE '\\' OR COALESCE(e.room_name, '') LIKE ? ESCAPE '\\' OR COALESCE(e.merchant, '') LIKE ? ESCAPE '\\' OR COALESCE(e.note, '') LIKE ? ESCAPE '\\' OR COALESCE(p.name, '') LIKE ? ESCAPE '\\' OR COALESCE(orig.title, '') LIKE ? ESCAPE '\\')`,
     );
-    baseParams.push(pattern, pattern, pattern, pattern, pattern);
+    baseParams.push(pattern, pattern, pattern, pattern, pattern, pattern);
   }
 
   const baseWhere = baseConditions.length > 0 ? `WHERE ${baseConditions.join(' AND ')}` : '';
@@ -802,9 +881,176 @@ export async function getExpenseAnalytics(
   };
 }
 
+export async function listRooms(conn: SqlConnection): Promise<RoomRecord[]> {
+  const rows = await conn.getAllAsync<RoomRow>(
+    'SELECT id, name, sort_order, created_at, updated_at FROM rooms ORDER BY sort_order ASC, created_at ASC, id ASC;',
+  );
+  return rows.map(r => ({
+    id: r.id,
+    name: r.name,
+    sortOrder: r.sort_order,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  }));
+}
+
+export async function listUsedRoomNames(conn: SqlConnection): Promise<string[]> {
+  const rows = await conn.getAllAsync<{ room_name: string }>(
+    'SELECT DISTINCT room_name FROM entries WHERE room_name IS NOT NULL ORDER BY room_name ASC;',
+  );
+  return rows.map(r => r.room_name);
+}
+
+export async function getRevenueAnalytics(
+  conn: SqlConnection,
+  period: DatePreset = 'thisMonth',
+  todayStr: string = getTodayDateString(),
+): Promise<RevenueAnalytics | null> {
+  const ledger = await getLedgerConfig(conn);
+  if (!ledger) return null;
+
+  const { startDate, endDate } = resolveDatePresetRange(period, todayStr);
+  const conditions: string[] = ["kind = 'income'"];
+  const params: SqlBindValue[] = [];
+  if (startDate) {
+    conditions.push('occurred_on >= ?');
+    params.push(startDate);
+  }
+  if (endDate) {
+    conditions.push('occurred_on <= ?');
+    params.push(endDate);
+  }
+  const whereSql = `WHERE ${conditions.join(' AND ')}`;
+
+  const summaryRow = await conn.getFirstAsync<{
+    total_income_cents: number;
+    income_count: number;
+    session_count: number;
+    total_duration_minutes: number;
+  }>(
+    `
+    SELECT
+      COALESCE(SUM(amount_cents), 0) AS total_income_cents,
+      COUNT(*) AS income_count,
+      COUNT(CASE WHEN room_name IS NOT NULL OR check_in_time IS NOT NULL THEN 1 END) AS session_count,
+      COALESCE(SUM(duration_minutes), 0) AS total_duration_minutes
+    FROM entries
+    ${whereSql};
+    `,
+    params,
+  );
+
+  const totalIncomeCents = summaryRow?.total_income_cents ?? 0;
+  const incomeCount = summaryRow?.income_count ?? 0;
+  const sessionCount = summaryRow?.session_count ?? 0;
+  const totalDurationMinutes = summaryRow?.total_duration_minutes ?? 0;
+
+  const channelRows = await conn.getAllAsync<{
+    payment_channel: string | null;
+    income_cents: number;
+    entry_count: number;
+  }>(
+    `
+    SELECT
+      payment_channel,
+      COALESCE(SUM(amount_cents), 0) AS income_cents,
+      COUNT(*) AS entry_count
+    FROM entries
+    ${whereSql}
+    GROUP BY payment_channel;
+    `,
+    params,
+  );
+
+  const channelByKey = new Map<PaymentChannel | null, { incomeCents: number; entryCount: number }>();
+  for (const row of channelRows) {
+    const key: PaymentChannel | null = isPaymentChannel(row.payment_channel)
+      ? row.payment_channel
+      : null;
+    const prev = channelByKey.get(key) ?? { incomeCents: 0, entryCount: 0 };
+    channelByKey.set(key, {
+      incomeCents: prev.incomeCents + row.income_cents,
+      entryCount: prev.entryCount + row.entry_count,
+    });
+  }
+
+  const channels: RevenueChannelSummary[] = PAYMENT_CHANNELS.map(channel => {
+    const stats = channelByKey.get(channel) ?? { incomeCents: 0, entryCount: 0 };
+    return {
+      channel,
+      label: paymentChannelLabel(channel),
+      incomeCents: stats.incomeCents,
+      entryCount: stats.entryCount,
+      sharePercent:
+        totalIncomeCents > 0 ? Math.round((stats.incomeCents / totalIncomeCents) * 100) : 0,
+      colorToken: CHANNEL_COLOR_MAP[channel],
+    };
+  });
+
+  const legacyNullChannel = channelByKey.get(null);
+  if (legacyNullChannel && (legacyNullChannel.incomeCents > 0 || legacyNullChannel.entryCount > 0)) {
+    channels.push({
+      channel: null,
+      label: '未指定渠道（历史）',
+      incomeCents: legacyNullChannel.incomeCents,
+      entryCount: legacyNullChannel.entryCount,
+      sharePercent:
+        totalIncomeCents > 0
+          ? Math.round((legacyNullChannel.incomeCents / totalIncomeCents) * 100)
+          : 0,
+      colorToken: 'gray',
+    });
+  }
+
+  const roomRows = await conn.getAllAsync<{
+    room_name: string | null;
+    income_cents: number;
+    entry_count: number;
+    session_count: number;
+    total_duration_minutes: number;
+  }>(
+    `
+    SELECT
+      room_name,
+      COALESCE(SUM(amount_cents), 0) AS income_cents,
+      COUNT(*) AS entry_count,
+      COUNT(CASE WHEN room_name IS NOT NULL OR check_in_time IS NOT NULL THEN 1 END) AS session_count,
+      COALESCE(SUM(duration_minutes), 0) AS total_duration_minutes
+    FROM entries
+    ${whereSql}
+    GROUP BY room_name
+    ORDER BY income_cents DESC, entry_count DESC, COALESCE(room_name, '') ASC;
+    `,
+    params,
+  );
+
+  const rooms: RevenueRoomSummary[] = roomRows.map(row => ({
+    roomName: row.room_name,
+    label: row.room_name === null ? '非包间收入' : formatRoomDisplayLabel(row.room_name),
+    incomeCents: row.income_cents,
+    entryCount: row.entry_count,
+    sessionCount: row.session_count,
+    totalDurationMinutes: row.total_duration_minutes,
+  }));
+
+  return {
+    currency: ledger.currency,
+    period,
+    startDate,
+    endDate,
+    totalIncomeCents,
+    incomeCount,
+    sessionCount,
+    totalDurationMinutes,
+    channels,
+    rooms,
+  };
+}
+
 export async function exportRawLedgerData(conn: SqlConnection): Promise<{
   ledger: LedgerConfig | null;
   projects: ProjectRecord[];
+  rooms: RoomRecord[];
   entries: EntryRecord[];
 }> {
   const ledger = await getLedgerConfig(conn);
@@ -816,6 +1062,8 @@ export async function exportRawLedgerData(conn: SqlConnection): Promise<{
     created_at: number;
     updated_at: number;
   }>('SELECT id, name, budget_cents, archived_at, created_at, updated_at FROM projects ORDER BY created_at ASC, id ASC;');
+
+  const rooms = await listRooms(conn);
 
   const entryRows = await conn.getAllAsync<{
     id: string;
@@ -833,8 +1081,13 @@ export async function exportRawLedgerData(conn: SqlConnection): Promise<{
     original_currency: string | null;
     original_amount_cents: number | null;
     exchange_rate: string | null;
+    payment_channel: string | null;
+    room_name: string | null;
+    check_in_time: string | null;
+    check_out_time: string | null;
+    duration_minutes: number | null;
   }>(
-    'SELECT id, kind, title, amount_cents, project_id, refund_of, quantity, merchant, note, occurred_on, created_at, updated_at, original_currency, original_amount_cents, exchange_rate FROM entries ORDER BY occurred_on ASC, created_at ASC, id ASC;',
+    'SELECT id, kind, title, amount_cents, project_id, refund_of, quantity, merchant, note, occurred_on, created_at, updated_at, original_currency, original_amount_cents, exchange_rate, payment_channel, room_name, check_in_time, check_out_time, duration_minutes FROM entries ORDER BY occurred_on ASC, created_at ASC, id ASC;',
   );
 
   return {
@@ -847,6 +1100,7 @@ export async function exportRawLedgerData(conn: SqlConnection): Promise<{
       createdAt: r.created_at,
       updatedAt: r.updated_at,
     })),
+    rooms,
     entries: entryRows.map(r => ({
       id: r.id,
       kind: r.kind,
@@ -863,6 +1117,11 @@ export async function exportRawLedgerData(conn: SqlConnection): Promise<{
       originalCurrency: isSupportedCurrency(r.original_currency) ? r.original_currency : null,
       originalAmountCents: r.original_amount_cents ?? null,
       exchangeRate: r.exchange_rate ?? null,
+      paymentChannel: isPaymentChannel(r.payment_channel) ? r.payment_channel : null,
+      roomName: r.room_name ?? null,
+      checkInTime: r.check_in_time ?? null,
+      checkOutTime: r.check_out_time ?? null,
+      durationMinutes: r.duration_minutes ?? null,
     })),
   };
 }

@@ -1,5 +1,6 @@
 import {
   Alert,
+  BottomSheet,
   Button,
   ContentUnavailableView,
   Group,
@@ -15,10 +16,13 @@ import {
   disabled,
   font,
   foregroundStyle,
+  lineLimit,
   listStyle,
   monospacedDigit,
   navigationBarTitleDisplayMode,
   navigationTitle,
+  presentationDetents,
+  presentationDragIndicator,
   refreshable,
   textSelection,
 } from '@expo/ui/swift-ui/modifiers';
@@ -34,12 +38,13 @@ import { formatCurrencyPickerLabel } from '../../ledger/currencies';
 import { formatTimestampLocal } from '../../ledger/dates';
 import { formatCents } from '../../ledger/money';
 import { evaluateBackupReminder } from '../../ledger/rules';
-import { type BackupMeta, type LedgerOverview } from '../../ledger/types';
+import { type BackupMeta, type LedgerOverview, type RoomRecord } from '../../ledger/types';
 import {
   getErrorMessage,
   type LedgerUiActions,
   useStoreRevision,
 } from '../shared/useLedgerData';
+import { RoomsManagerSheetContent } from './RoomsManagerSheet.ios';
 
 type SettingsScreenProps = {
   store: LedgerStore;
@@ -50,9 +55,11 @@ type SettingsScreenProps = {
 export function SettingsScreen({ store, actions, isActive = true }: SettingsScreenProps) {
   const revision = useStoreRevision(store);
   const [overview, setOverview] = useState<LedgerOverview | null>(null);
+  const [rooms, setRooms] = useState<RoomRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
+  const [roomsSheetOpen, setRoomsSheetOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [picking, setPicking] = useState(false);
   const [backupMeta, setBackupMeta] = useState<BackupMeta | null>(null);
@@ -64,10 +71,15 @@ export function SettingsScreen({ store, actions, isActive = true }: SettingsScre
     const reqId = ++reqIdRef.current;
     setError(null);
     try {
-      const [next, meta] = await Promise.all([store.getOverview(), readBackupMeta()]);
+      const [next, meta, roomList] = await Promise.all([
+        store.getOverview(),
+        readBackupMeta(),
+        store.listRooms(),
+      ]);
       if (reqId !== reqIdRef.current) return;
       setOverview(next);
       setBackupMeta(meta);
+      setRooms(roomList);
     } catch (err) {
       if (reqId !== reqIdRef.current) return;
       setError(getErrorMessage(err, '读取账本设置失败'));
@@ -126,6 +138,12 @@ export function SettingsScreen({ store, actions, isActive = true }: SettingsScre
     }
   }, [actions, picking]);
 
+  const roomsPreviewText = useMemo(() => {
+    if (rooms.length === 0) return '暂未设置';
+    const head = rooms.slice(0, 6).map(r => r.name).join('、');
+    return rooms.length > 6 ? `${head} 等 ${rooms.length} 个` : head;
+  }, [rooms]);
+
   const body =
     loading && !overview && !error ? (
       <VStack alignment="center" spacing={12}>
@@ -182,6 +200,40 @@ export function SettingsScreen({ store, actions, isActive = true }: SettingsScre
               跟随系统
             </Text>
           </LabeledContent>
+        </Section>
+
+        <Section
+          title="常用房间管理"
+          footer={
+            <Text>
+              维护门店常用包间或桌台列表，可在“记收入”时一键点选并记录开房与离场时段。
+            </Text>
+          }>
+          <LabeledContent label="常用房间">
+            <Text
+              modifiers={[
+                monospacedDigit(),
+                foregroundStyle({ type: 'hierarchical', style: 'secondary' }),
+              ]}>
+              {rooms.length > 0 ? `${rooms.length} 个` : '暂未设置'}
+            </Text>
+          </LabeledContent>
+          {rooms.length > 0 ? (
+            <LabeledContent label="房间预览">
+              <Text
+                modifiers={[
+                  lineLimit(2),
+                  foregroundStyle({ type: 'hierarchical', style: 'secondary' }),
+                ]}>
+                {roomsPreviewText}
+              </Text>
+            </LabeledContent>
+          ) : null}
+          <Button
+            label="管理常用房间"
+            systemImage="door.left.hand.closed"
+            onPress={() => setRoomsSheetOpen(true)}
+          />
         </Section>
 
         <Section
@@ -243,26 +295,48 @@ export function SettingsScreen({ store, actions, isActive = true }: SettingsScre
       </List>
     );
 
+  const alertWrappedBody = (
+    <Alert
+      title={alertState?.title ?? '提示'}
+      isPresented={alertState !== null}
+      onIsPresentedChange={open => {
+        if (!open) setAlertState(null);
+      }}>
+      <Alert.Trigger>{body}</Alert.Trigger>
+      <Alert.Actions>
+        <Button label="知道了" role="cancel" onPress={() => setAlertState(null)} />
+      </Alert.Actions>
+      <Alert.Message>
+        <Text>{alertState?.message ?? ''}</Text>
+      </Alert.Message>
+    </Alert>
+  );
+
   return (
     <Group
       modifiers={[
         navigationTitle('设置'),
         navigationBarTitleDisplayMode('inline'),
       ]}>
-      <Alert
-        title={alertState?.title ?? '提示'}
-        isPresented={alertState !== null}
+      <BottomSheet
+        isPresented={roomsSheetOpen}
         onIsPresentedChange={open => {
-          if (!open) setAlertState(null);
-        }}>
-        <Alert.Trigger>{body}</Alert.Trigger>
-        <Alert.Actions>
-          <Button label="知道了" role="cancel" onPress={() => setAlertState(null)} />
-        </Alert.Actions>
-        <Alert.Message>
-          <Text>{alertState?.message ?? ''}</Text>
-        </Alert.Message>
-      </Alert>
+          if (!open) setRoomsSheetOpen(false);
+        }}
+        anchor={alertWrappedBody}>
+        <Group
+          modifiers={[
+            presentationDetents(['large']),
+            presentationDragIndicator('visible'),
+          ]}>
+          {roomsSheetOpen ? (
+            <RoomsManagerSheetContent
+              store={store}
+              onClose={() => setRoomsSheetOpen(false)}
+            />
+          ) : null}
+        </Group>
+      </BottomSheet>
     </Group>
   );
 }

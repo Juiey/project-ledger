@@ -8,6 +8,7 @@ import {
   type EntryListItem,
   type EntryScopeFilter,
   type LedgerConfig,
+  type PaymentChannel,
   type ProjectSummary,
   type ValidatedBackupSummary,
 } from '../../ledger/types';
@@ -17,6 +18,8 @@ export type EntriesFilterPreset = {
   scope?: EntryScopeFilter;
   kind?: EntryKind | 'all';
   datePreset?: DatePreset;
+  paymentChannel?: PaymentChannel | 'all';
+  roomName?: string | null;
 };
 
 export type LedgerTabId = 'overview' | 'projects' | 'entries' | 'stats';
@@ -111,6 +114,8 @@ export type LedgerUiActions = {
     scope?: EntryScopeFilter;
     kind?: EntryKind | 'all';
     datePreset?: DatePreset;
+    paymentChannel?: PaymentChannel | 'all';
+    roomName?: string | null;
   }) => void;
 };
 
